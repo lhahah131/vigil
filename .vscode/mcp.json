@@ -1,0 +1,13 @@
+{
+  "servers": {
+    "vigil": {
+      "type": "stdio",
+      "command": "wsl.exe",
+      "args": [
+        "-e",
+        "/home/adisuryadi/.cargo/bin/vigil",
+        "mcp-server"
+      ]
+    }
+  }
+}

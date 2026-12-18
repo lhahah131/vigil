@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "vigil-wsl": {
+      "command": "wsl.exe",
+      "args": [
+        "-e",
+        "/home/<USERNAME>/.cargo/bin/vigil",
+        "mcp-server"
+      ]
+    },
+    "vigil-native": {
+      "command": "vigil",
+      "args": [
+        "mcp-server"
+      ]
+    }
+  }
+}

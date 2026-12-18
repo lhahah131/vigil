@@ -1,0 +1,707 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use crate::agents::llm_client::{chat_with_model, verify_model_mesh};
+use crate::agents::manager::{fetch_delta_findings, run_triage_for_role, synthesize_and_export};
+use crate::core::case_state::{CasePhase, CaseState, ExecutionMode, Role, RoleStatus};
+use crate::core::case_vault::CaseVault;
+use crate::core::config::{AppConfig, EffortLevel, ModelConfig};
+use crate::core::init_case::{InitCaseOptions, init_case};
+use crate::core::state_machine::advance_phase;
+use crate::tools::capability::CapabilitiesReport;
+use crate::tools::timeline::TimelineFormat;
+
+use super::orchestrator::run_orchestrated_prompt;
+use super::raw_input::read_interactive_line;
+use super::ui_widgets::{ModelPanelState, render_effort_slider, select_menu, select_model_panel};
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show available slash commands"),
+    ("/mcp", "Show MCP server JSON config for clients"),
+    ("/config", "Show config path and API/Ollama models"),
+    ("/add-model", "Register a new API or Ollama model"),
+    ("/capabilities", "Detect yara, fls, icat, and vol in PATH"),
+    ("/mesh-test", "Handshake all models in [[orchestrator.models]]"),
+    ("/init-case <id> <archive>", "Initialize case from .tar/.tar.gz/.tgz"),
+    ("/advance <triage|deep_dive|synthesis>", "Advance active case phase (Manager)"),
+    ("/triage <log_surgeon|code_surgeon|os_surgeon>", "Run native triage scan for a surgeon"),
+    ("/delta", "Fetch unseen findings and mark delivered"),
+    ("/export <json|csv>", "Export sorted UTC timeline"),
+    ("/mode <auto|manual>", "Switch execution mode"),
+    ("/model <name>", "Switch active model from config.toml"),
+    ("/clear", "Clear terminal screen and redraw header"),
+    ("/exit", "Exit interactive shell"),
+];
+
+pub struct ShellSession {
+    pub config: AppConfig,
+    pub vault: CaseVault,
+    pub active_case: Option<CaseState>,
+    pub mode: ExecutionMode,
+    pub allow_all: bool,
+    pub active_model_index: usize,
+    pub session_tokens: u64,
+}
+
+impl ShellSession {
+    pub fn new(config: AppConfig, vault: CaseVault, initial_case_id: Option<&str>) -> Self {
+        let active_case = initial_case_id.and_then(|id| vault.load(id).ok());
+        let mode = active_case
+            .as_ref()
+            .map(|c| c.execution_mode)
+            .unwrap_or(config.orchestrator.default_mode);
+        let allow_all = matches!(mode, ExecutionMode::Auto);
+        Self {
+            config,
+            vault,
+            active_case,
+            mode,
+            allow_all,
+            active_model_index: 0,
+            session_tokens: 0,
+        }
+    }
+
+    pub fn active_model(&self) -> Option<&ModelConfig> {
+        self.config.orchestrator.models.get(self.active_model_index)
+    }
+
+    pub fn format_status_bar(&self) -> String {
+        let mode_str = match self.mode {
+            ExecutionMode::Auto => "auto",
+            ExecutionMode::Manual => "manual",
+        };
+        let (case_str, phase_str, budget_str) = match &self.active_case {
+            Some(c) => (
+                c.case_id.as_str(),
+                phase_label(c.current_phase),
+                format!(
+                    "{}/{}",
+                    c.tool_budget.max_calls.saturating_sub(c.tool_budget.used_calls),
+                    c.tool_budget.max_calls
+                ),
+            ),
+            None => ("no-case", "init", "0/0".to_string()),
+        };
+
+        let (model_str, ctx_window) = match self.active_model() {
+            Some(m) => (m.name.as_str(), m.context_window),
+            None => ("no-model", None),
+        };
+
+        let ctx_display = match ctx_window {
+            Some(max) => {
+                let pct = (self.session_tokens as f64 / max.max(1) as f64) * 100.0;
+                let color = if pct >= 95.0 {
+                    "\x1b[31m"
+                } else if pct >= 80.0 {
+                    "\x1b[33m"
+                } else {
+                    "\x1b[0m"
+                };
+                format!(
+                    "{color}ctx {}/{} ({pct:.1}%)\x1b[0m",
+                    format_tokens(self.session_tokens),
+                    format_tokens(max)
+                )
+            }
+            None => format!("ctx {} (limit unset)", format_tokens(self.session_tokens)),
+        };
+
+        format!(
+            "\x1b[33m{mode_str}\x1b[0m · {case_str} ({phase_str}) · budget {budget_str} · \x1b[36m{model_str}\x1b[0m · {ctx_display}"
+        )
+    }
+}
+
+pub fn run_interactive_shell(
+    config: AppConfig,
+    vault: CaseVault,
+    initial_case_id: Option<&str>,
+) -> io::Result<()> {
+    let mut session = ShellSession::new(config, vault, initial_case_id);
+    let mut stdout = io::stdout();
+
+    print_header(&session, &mut stdout)?;
+
+    loop {
+        writeln!(stdout, "\x1b[90m{}\x1b[0m", "─".repeat(72))?;
+        let Some(line) = read_interactive_line(SLASH_COMMANDS, &mut stdout)? else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed == "/" {
+            print_slash_menu(&mut stdout)?;
+            continue;
+        }
+
+        if trimmed.starts_with('/') {
+            if !handle_slash_command(&mut session, trimmed, &mut stdout)? {
+                break;
+            }
+        } else {
+            handle_prompt(&mut session, trimmed, &mut stdout)?;
+        }
+
+        writeln!(stdout, "  {}", session.format_status_bar())?;
+    }
+
+    Ok(())
+}
+
+fn print_header<W: Write>(session: &ShellSession, out: &mut W) -> io::Result<()> {
+    let model_line = match session.active_model() {
+        Some(m) => {
+            let eff = render_effort_slider(m.effort.unwrap_or_default()).1;
+            format!("{} ({}) · {eff}", m.name, m.model)
+        }
+        None => "MCP / No local model configured".to_string(),
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "~".to_string());
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "  \x1b[38;5;39m  ▄███▄  \x1b[0m  \x1b[1;38;5;45mvigil\x1b[0m \x1b[90mv{}\x1b[0m",
+        env!("CARGO_PKG_VERSION")
+    )?;
+    writeln!(
+        out,
+        "  \x1b[38;5;38m █▀\x1b[38;5;51m•●•\x1b[38;5;43m▀█ \x1b[0m  \x1b[90m{model_line}\x1b[0m"
+    )?;
+    writeln!(
+        out,
+        "  \x1b[38;5;32m █ \x1b[38;5;45m▀▄▀\x1b[38;5;37m █ \x1b[0m  \x1b[90m{cwd}\x1b[0m"
+    )?;
+    writeln!(
+        out,
+        "  \x1b[38;5;26m  ▀███▀  \x1b[0m  \x1b[90mType `/` for commands, or prompt directly.\x1b[0m"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "  {}", session.format_status_bar())?;
+    Ok(())
+}
+
+fn print_slash_menu<W: Write>(out: &mut W) -> io::Result<()> {
+    writeln!(out)?;
+    for (cmd, desc) in SLASH_COMMANDS {
+        writeln!(out, "  \x1b[36m{cmd:<42}\x1b[0m \x1b[90m{desc}\x1b[0m")?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn handle_slash_command<W: Write>(
+    session: &mut ShellSession,
+    input: &str,
+    out: &mut W,
+) -> io::Result<bool> {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    match parts.first().copied().unwrap_or("") {
+        "/exit" | "/quit" => return Ok(false),
+        "/help" => print_slash_menu(out)?,
+        "/mcp" => {
+            let mcp_json = serde_json::json!({
+                "mcpServers": {
+                    "vigil-wsl": {
+                        "command": "wsl.exe",
+                        "args": ["-e", "vigil", "mcp-server"]
+                    },
+                    "vigil-native": {
+                        "command": "vigil",
+                        "args": ["mcp-server"]
+                    }
+                }
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&mcp_json).unwrap_or_default())?;
+        }
+        "/config" => {
+            let cfg_path = default_config_path_display();
+            writeln!(out, "  config_path: {cfg_path}")?;
+            writeln!(out, "  models ({}):", session.config.orchestrator.models.len())?;
+            for m in &session.config.orchestrator.models {
+                writeln!(
+                    out,
+                    "    - {} ({:?} / {}) endpoint={} key_env={}",
+                    m.name,
+                    m.provider,
+                    m.model,
+                    m.endpoint.as_deref().unwrap_or("default"),
+                    m.api_key_env.as_deref().unwrap_or("none")
+                )?;
+            }
+        }
+        "/add-model" => handle_add_model(session, out)?,
+        "/clear" => {
+            write!(out, "\x1b[2J\x1b[H")?;
+            print_header(session, out)?;
+        }
+        "/capabilities" => {
+            let caps = CapabilitiesReport::detect(&session.config);
+            writeln!(out, "{}", serde_json::to_string_pretty(&caps).unwrap_or_default())?;
+        }
+        "/mesh-test" => {
+            let report = verify_model_mesh(&session.config, session.active_case.as_mut());
+            if let Some(case) = &session.active_case {
+                let _ = session.vault.save(case);
+            }
+            writeln!(out, "{}", serde_json::to_string_pretty(&report).unwrap_or_default())?;
+        }
+        "/mode" => match parts.get(1).copied() {
+            Some("auto") => {
+                session.mode = ExecutionMode::Auto;
+                session.allow_all = true;
+                log_agent_event(out, "manager", "mode -> auto (allow_all=true)")?;
+            }
+            Some("manual") => {
+                session.mode = ExecutionMode::Manual;
+                session.allow_all = false;
+                log_agent_event(out, "manager", "mode -> manual (confirmations enabled)")?;
+            }
+            _ => {
+                if let Some(choice) = select_menu(
+                    "Select Execution Mode",
+                    &["auto (run without asking)", "manual (confirm before actions)"],
+                    out,
+                )? {
+                    session.mode = if choice == 0 {
+                        ExecutionMode::Auto
+                    } else {
+                        ExecutionMode::Manual
+                    };
+                    session.allow_all = choice == 0;
+                    log_agent_event(out, "manager", &format!("mode -> {:?}", session.mode))?;
+                }
+            }
+        },
+        "/model" => match parts.get(1).copied() {
+            Some(name) => {
+                if let Some(idx) = session
+                    .config
+                    .orchestrator
+                    .models
+                    .iter()
+                    .position(|m| m.name == name)
+                {
+                    session.active_model_index = idx;
+                    writeln!(out, "  \x1b[90m└\x1b[0m switched active model to '{name}'")?;
+                } else {
+                    writeln!(out, "  \x1b[31m└ error:\x1b[0m model '{name}' not found in config.toml")?;
+                }
+            }
+            None => handle_model_panel(session, out)?,
+        },
+        "/init-case" => {
+            if parts.len() < 3 {
+                writeln!(out, "  \x1b[33musage:\x1b[0m /init-case <case_id> <archive_path>")?;
+                return Ok(true);
+            }
+            let opts = InitCaseOptions {
+                max_calls: session.config.orchestrator.tool_budget.max_calls,
+                extraction_limits: session.config.extraction_limits().unwrap_or_default(),
+            };
+            match init_case(&session.vault, parts[1], PathBuf::from(parts[2]), session.mode, opts) {
+                Ok(state) => {
+                    writeln!(out, "  initialized case '{}' in {:?}", state.case_id, state.current_phase)?;
+                    session.active_case = Some(state);
+                }
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        "/advance" => {
+            if !confirm_action(session, "advance_phase", "manager", out)? {
+                return Ok(true);
+            }
+            let Some(case) = session.active_case.as_mut() else {
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case; run /init-case first")?;
+                return Ok(true);
+            };
+            let next = match parts.get(1).copied() {
+                Some("triage") => CasePhase::Triage,
+                Some("deep_dive") => CasePhase::DeepDive,
+                Some("synthesis") => {
+                    case.role_status.manager.status = RoleStatus::Completed;
+                    CasePhase::Synthesis
+                }
+                _ => {
+                    writeln!(out, "  \x1b[33musage:\x1b[0m /advance <triage|deep_dive|synthesis>")?;
+                    return Ok(true);
+                }
+            };
+            match advance_phase(case, next, Role::Manager) {
+                Ok(()) => {
+                    let _ = session.vault.save(case);
+                    log_agent_event(out, "manager", &format!("advanced phase -> {:?}", case.current_phase))?;
+                }
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        "/triage" => {
+            let role_name = parts.get(1).copied().unwrap_or("");
+            let role = match role_name {
+                "log_surgeon" => Role::LogSurgeon,
+                "code_surgeon" => Role::CodeSurgeon,
+                "os_surgeon" => Role::OsSurgeon,
+                _ => {
+                    writeln!(out, "  \x1b[33musage:\x1b[0m /triage <log_surgeon|code_surgeon|os_surgeon>")?;
+                    return Ok(true);
+                }
+            };
+            if !confirm_action(session, "run_triage_scan", role_name, out)? {
+                return Ok(true);
+            }
+            let Some(case) = session.active_case.as_mut() else {
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case")?;
+                return Ok(true);
+            };
+            log_agent_event(out, role_name, "scanning assigned evidence scope...")?;
+            match run_triage_for_role(&session.vault, case, role, None) {
+                Ok(res) => log_agent_event(
+                    out,
+                    role_name,
+                    &format!(
+                        "triage complete: {} added, {} duplicates skipped",
+                        res.added_ids.len(),
+                        res.duplicates_skipped
+                    ),
+                )?,
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        "/delta" => {
+            if !confirm_action(session, "get_delta_findings", "manager", out)? {
+                return Ok(true);
+            }
+            let Some(case) = session.active_case.as_mut() else {
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case")?;
+                return Ok(true);
+            };
+            log_agent_event(out, "manager", "fetching unseen delta findings...")?;
+            match fetch_delta_findings(&session.vault, case, Role::Manager, 25) {
+                Ok(page) => writeln!(out, "{}", serde_json::to_string_pretty(&page).unwrap_or_default())?,
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        "/export" => {
+            if !confirm_action(session, "export_utc_timeline", "manager", out)? {
+                return Ok(true);
+            }
+            let Some(case) = session.active_case.as_mut() else {
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case")?;
+                return Ok(true);
+            };
+            let fmt = match parts.get(1).copied() {
+                Some("csv") => TimelineFormat::Csv,
+                _ => TimelineFormat::Json,
+            };
+            log_agent_event(out, "manager", "exporting sorted UTC timeline...")?;
+            match synthesize_and_export(&session.vault, case, fmt) {
+                Ok(res) => writeln!(out, "{}", serde_json::to_string_pretty(&res).unwrap_or_default())?,
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        other => writeln!(out, "  \x1b[31munknown command:\x1b[0m {other} (type /help)")?,
+    }
+    Ok(true)
+}
+
+fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W) -> io::Result<()> {
+    if session.config.orchestrator.manager_model.is_some() {
+        return run_orchestrated_prompt(session, prompt, out);
+    }
+    let Some(model) = session.active_model().cloned() else {
+        writeln!(
+            out,
+            "  \x1b[33mno model configured:\x1b[0m add [[orchestrator.models]] in config.toml or type `/` for slash commands."
+        )?;
+        return Ok(());
+    };
+
+    let system_prompt = match &session.active_case {
+        Some(case) => format!(
+            "You are a Linux VPS DFIR assistant. Active case: {}, phase: {:?}, findings: {}. Keep answers concise and technical.",
+            case.case_id,
+            case.current_phase,
+            case.findings.len()
+        ),
+        None => "You are a Linux VPS DFIR assistant. No case is loaded yet. Keep answers concise.".to_string(),
+    };
+
+    let timeout = session.config.sandbox.subprocess_timeout_secs;
+    match chat_with_model(&model, &system_prompt, prompt, timeout) {
+        Ok(res) => {
+            session.session_tokens = session.session_tokens.saturating_add(res.total_tokens);
+            writeln!(out, "\n{}\n", res.reply.trim())?;
+            writeln!(
+                out,
+                "  \x1b[90m+{} tokens (in: {}, out: {})\x1b[0m",
+                res.total_tokens, res.prompt_tokens, res.completion_tokens
+            )?;
+        }
+        Err(err) => writeln!(out, "  \x1b[31mLLM error:\x1b[0m {err}")?,
+    }
+    Ok(())
+}
+
+pub(crate) fn log_agent_event<W: Write>(out: &mut W, role: &str, message: &str) -> io::Result<()> {
+    writeln!(out, "  \x1b[35m[{role}]\x1b[0m {message}")
+}
+
+pub(crate) fn confirm_action<W: Write>(
+    session: &mut ShellSession,
+    action: &str,
+    role: &str,
+    out: &mut W,
+) -> io::Result<bool> {
+    if session.allow_all {
+        return Ok(true);
+    }
+    let title = format!("Allow [{action}] as {role}?");
+    match select_menu(&title, &["Allow once", "Allow all (this session)", "Deny"], out)? {
+        Some(0) => Ok(true),
+        Some(1) => {
+            session.allow_all = true;
+            session.mode = ExecutionMode::Auto;
+            log_agent_event(out, "manager", "allow_all enabled for this session")?;
+            Ok(true)
+        }
+        _ => {
+            log_agent_event(out, role, "action denied by operator")?;
+            Ok(false)
+        }
+    }
+}
+
+fn handle_model_panel<W: Write>(session: &mut ShellSession, out: &mut W) -> io::Result<()> {
+    if session.config.orchestrator.models.is_empty() {
+        writeln!(out, "  \x1b[33m└ no models configured:\x1b[0m run /add-model first")?;
+        return Ok(());
+    }
+    let names: Vec<String> = session
+        .config
+        .orchestrator
+        .models
+        .iter()
+        .map(|m| m.name.clone())
+        .collect();
+    let mgr_idx = session
+        .config
+        .orchestrator
+        .manager_model
+        .as_deref()
+        .and_then(|n| names.iter().position(|x| x == n))
+        .unwrap_or(session.active_model_index);
+    let sur_idx = session
+        .config
+        .orchestrator
+        .surgeon_model
+        .as_deref()
+        .and_then(|n| names.iter().position(|x| x == n))
+        .unwrap_or(session.active_model_index);
+    let initial = ModelPanelState {
+        active_idx: session.active_model_index,
+        manager_idx: mgr_idx,
+        surgeon_idx: sur_idx,
+        manager_effort: session.config.orchestrator.models[mgr_idx]
+            .effort
+            .unwrap_or(EffortLevel::High),
+        surgeon_effort: session.config.orchestrator.models[sur_idx]
+            .effort
+            .unwrap_or(EffortLevel::Medium),
+        orchestrator_mode: session.config.orchestrator.manager_model.is_some(),
+    };
+
+    if let Some(updated) = select_model_panel(&names, initial, out)? {
+        session.active_model_index = updated.active_idx;
+        session.config.orchestrator.models[updated.manager_idx].effort =
+            Some(updated.manager_effort);
+        session.config.orchestrator.models[updated.surgeon_idx].effort =
+            Some(updated.surgeon_effort);
+        if updated.orchestrator_mode {
+            session.config.orchestrator.manager_model = Some(names[updated.manager_idx].clone());
+            session.config.orchestrator.surgeon_model = Some(names[updated.surgeon_idx].clone());
+        } else {
+            session.config.orchestrator.manager_model = None;
+            session.config.orchestrator.surgeon_model = None;
+        }
+        save_config_quietly(&session.config);
+        writeln!(
+            out,
+            "  \x1b[90m└\x1b[0m model config saved (manager={}, surgeons={})",
+            names[updated.manager_idx], names[updated.surgeon_idx]
+        )?;
+    }
+    Ok(())
+}
+
+fn save_config_quietly(config: &AppConfig) {
+    if let Some(cfg_dir) = dirs::config_dir().map(|p| p.join("vps-forensic-mcp")) {
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        if let Ok(toml_str) = toml::to_string_pretty(config) {
+            let _ = std::fs::write(cfg_dir.join("config.toml"), toml_str);
+        }
+    }
+}
+
+fn default_config_path_display() -> String {
+    dirs::config_dir()
+        .map(|p| p.join("vps-forensic-mcp").join("config.toml"))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/vps-forensic-mcp/config.toml".to_string())
+}
+
+fn prompt_field_default<W: Write>(
+    out: &mut W,
+    label: &str,
+    default: Option<&str>,
+) -> io::Result<String> {
+    match default {
+        Some(def) => write!(out, "  \x1b[36m{label}\x1b[0m \x1b[90m[{def}]\x1b[0m: ")?,
+        None => write!(out, "  \x1b[36m{label}\x1b[0m: ")?,
+    }
+    out.flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(default.unwrap_or("").to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn handle_add_model<W: Write>(session: &mut ShellSession, out: &mut W) -> io::Result<()> {
+    writeln!(out, "  \x1b[90mRegister model (leave Alias empty to cancel)\x1b[0m")?;
+    let name = prompt_field_default(out, "Alias name (e.g. cloud-gpt)", None)?;
+    if name.is_empty() {
+        writeln!(out, "  \x1b[33mcancelled\x1b[0m")?;
+        return Ok(());
+    }
+
+    let provider = match select_menu(
+        "Select Provider",
+        &["api (OpenAI-compatible)", "ollama (local)"],
+        out,
+    )? {
+        Some(0) => crate::core::config::ModelProvider::Api,
+        Some(1) => crate::core::config::ModelProvider::Ollama,
+        _ => {
+            writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
+            return Ok(());
+        }
+    };
+
+    let (default_model, default_ep, default_key) = match provider {
+        crate::core::config::ModelProvider::Api => {
+            ("gpt-4o-mini", "https://api.openai.com", Some("OPENAI_API_KEY"))
+        }
+        crate::core::config::ModelProvider::Ollama => ("llama3", "http://127.0.0.1:11434", None),
+    };
+
+    let model = prompt_field_default(out, "Model ID", Some(default_model))?;
+    let ep_raw = prompt_field_default(out, "Endpoint URL", Some(default_ep))?;
+    let endpoint = if ep_raw.is_empty() { None } else { Some(ep_raw) };
+
+    let api_key_env = match default_key {
+        Some(def) => {
+            let key_raw = prompt_field_default(out, "API key env var", Some(def))?;
+            if key_raw.is_empty() { None } else { Some(key_raw) }
+        }
+        None => None,
+    };
+
+    let context_window = loop {
+        let ctx_raw = prompt_field_default(out, "Context window (optional)", None)?;
+        if ctx_raw.is_empty() {
+            break None;
+        }
+        match ctx_raw.parse::<u64>() {
+            Ok(v) if v > 0 => break Some(v),
+            _ => writeln!(out, "  \x1b[33menter a positive number or leave empty\x1b[0m")?,
+        }
+    };
+
+    session.config.orchestrator.models.push(ModelConfig {
+        name: name.clone(),
+        provider,
+        model,
+        endpoint,
+        api_key_env,
+        context_window,
+        effort: Some(EffortLevel::Medium),
+    });
+    session.active_model_index = session.config.orchestrator.models.len() - 1;
+
+    if let Some(cfg_dir) = dirs::config_dir().map(|p| p.join("vps-forensic-mcp")) {
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let cfg_path = cfg_dir.join("config.toml");
+        if let Ok(toml_str) = toml::to_string_pretty(&session.config) {
+            if std::fs::write(&cfg_path, toml_str).is_ok() {
+                writeln!(out, "  saved model '{name}' to {}", cfg_path.display())?;
+                return Ok(());
+            }
+        }
+    }
+    writeln!(out, "  registered model '{name}' for this session")?;
+    Ok(())
+}
+
+fn phase_label(phase: CasePhase) -> &'static str {
+    match phase {
+        CasePhase::Init => "init",
+        CasePhase::Triage => "triage",
+        CasePhase::DeepDive => "deep_dive",
+        CasePhase::Synthesis => "synthesis",
+    }
+}
+
+fn format_tokens(count: u64) -> String {
+    if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_token_and_context_window_status_bar() {
+        let mut config = AppConfig::default();
+        config.orchestrator.models.push(ModelConfig {
+            name: "local".to_string(),
+            provider: crate::core::config::ModelProvider::Ollama,
+            model: "llama3".to_string(),
+            endpoint: Some("http://127.0.0.1:11434".to_string()),
+            api_key_env: None,
+            context_window: Some(100_000),
+            effort: None,
+        });
+        let vault = CaseVault::new(std::env::temp_dir().join("vps-forensic-mcp-tui-test"));
+        let mut session = ShellSession::new(config, vault, None);
+        session.session_tokens = 2_500;
+
+        let bar = session.format_status_bar();
+        assert!(bar.contains("manual"));
+        assert!(bar.contains("local"));
+        assert!(bar.contains("2.5k/100.0k (2.5%)"));
+    }
+
+    #[test]
+    fn slash_help_renders_command_menu() {
+        let mut buf = Vec::new();
+        print_slash_menu(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("/init-case"));
+        assert!(text.contains("/mesh-test"));
+        assert!(text.contains("/export"));
+    }
+}

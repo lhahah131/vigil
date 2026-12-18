@@ -1,0 +1,35 @@
+# Copy to ~/.config/vps-forensic-mcp/config.toml (Linux/macOS)
+# or %APPDATA%\vps-forensic-mcp\config.toml (Windows)
+
+[tools]
+# Empty string means auto-detect from PATH.
+yara = ""
+fls = ""
+vol = ""
+
+[orchestrator]
+default_mode = "manual"
+models = []
+
+# Example multi-provider models (uncomment and run `vps-forensic-mcp mesh-test`):
+# [[orchestrator.models]]
+# name = "local-ollama"
+# provider = "ollama"
+# model = "llama3"
+# endpoint = "http://127.0.0.1:11434"
+#
+# [[orchestrator.models]]
+# name = "cloud-api"
+# provider = "api"
+# model = "gpt-4o-mini"
+# endpoint = "https://api.openai.com"
+# api_key_env = "OPENAI_API_KEY"
+
+[orchestrator.tool_budget]
+max_calls = 15
+
+[sandbox]
+mode = "native"
+max_extract_files = 10000
+max_extract_mb = 5120
+subprocess_timeout_secs = 120
