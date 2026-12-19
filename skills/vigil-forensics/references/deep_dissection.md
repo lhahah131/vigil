@@ -15,7 +15,8 @@ For every suspicious pattern found in `triage`, test whether an actual vulnerabi
   - Trace whether any persistence command points back to a file discovered by `code_surgeon` or a timestamp matching `log_surgeon`.
 
 ## 2. Verification Rules
-- Always pass a valid `ref_finding_id` from `get_delta_findings` to `deep_inspect`.
+- Always pass `case_id`, `role`, a valid `ref_finding_id` from `get_delta_findings`, and an explicit `action` (`"read_file"`, `"yara_scan"`, `"fls_list"`, `"icat_extract"`, `"vol_pslist"`, `"vol_netscan"`, or `"vol_bash"`) to `deep_inspect`.
+- If an external tool is `unavailable`, fall back to `action: "read_file"` for text artifacts and record the limitation in the report.
 - Distinguish clearly between **Confirmed** (direct artifact + timestamp/IoC proof), **Suspected** (partial indicator), and **False Positive** (benign match).
 - Stop dissecting once the entry vector, execution chain, and persistence mechanisms are established or when `budget_remaining` drops to 20% of `max_calls`.
 

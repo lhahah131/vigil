@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "vigil": {
+      "command": "vigil",
+      "args": [
+        "mcp-server"
+      ]
+    }
+  }
+}

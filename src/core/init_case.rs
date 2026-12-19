@@ -121,6 +121,12 @@ impl From<io::Error> for InitCaseError {
     }
 }
 
+enum SourceKind {
+    Archive(ArchiveFormat),
+    SingleFile,
+    Directory,
+}
+
 pub fn init_case(
     vault: &CaseVault,
     case_id: impl Into<String>,
@@ -135,18 +141,17 @@ pub fn init_case(
         &super::case_state::Role::Manager,
     )?;
 
-    let source_path = validate_source_file(archive_path.as_ref())?;
-    let archive_format = archive_format(&source_path)?;
+    let (source_path, source_kind) = validate_and_classify_source(archive_path.as_ref())?;
     let workspace = vault.create_case_workspace(&state.case_id)?;
 
     let result = (|| {
-        let source_sha256 = sha256_file(&source_path)?;
+        let source_sha256 = compute_source_sha256(&source_path, &source_kind)?;
         initialize_case_contents(
             vault,
             &mut state,
             &source_path,
             source_sha256,
-            archive_format,
+            source_kind,
             &workspace,
             options.extraction_limits,
         )
@@ -169,19 +174,47 @@ fn initialize_case_contents(
     state: &mut CaseState,
     source_path: &Path,
     source_sha256: String,
-    format: ArchiveFormat,
+    kind: SourceKind,
     workspace: &Path,
     extraction_limits: ExtractionLimits,
 ) -> Result<CaseState, InitCaseError> {
-    let _extracted_path = extract_archive(
-        source_path,
-        workspace,
-        INITIAL_ARTIFACT_ID,
-        format,
-        extraction_limits,
-    )?;
+    let target_root = workspace.join("extracted").join(INITIAL_ARTIFACT_ID);
+    match &kind {
+        SourceKind::Archive(format) => {
+            let _extracted_path = extract_archive(
+                source_path,
+                workspace,
+                INITIAL_ARTIFACT_ID,
+                *format,
+                extraction_limits,
+            )?;
+        }
+        SourceKind::SingleFile => {
+            let file_size = fs::metadata(source_path)?.len();
+            if file_size > extraction_limits.max_total_bytes {
+                return Err(InitCaseError::InvalidSourceFile(source_path.to_path_buf()));
+            }
+            fs::create_dir_all(&target_root)?;
+            let file_name = source_path
+                .file_name()
+                .ok_or_else(|| InitCaseError::InvalidSourceFile(source_path.to_path_buf()))?;
+            fs::copy(source_path, target_root.join(file_name))?;
+        }
+        SourceKind::Directory => {
+            fs::create_dir_all(&target_root)?;
+            let mut entries = 0usize;
+            let mut total_bytes = 0u64;
+            copy_dir_bounded(
+                source_path,
+                &target_root,
+                extraction_limits,
+                &mut entries,
+                &mut total_bytes,
+            )?;
+        }
+    }
 
-    if sha256_file(source_path)? != source_sha256 {
+    if compute_source_sha256(source_path, &kind)? != source_sha256 {
         return Err(InitCaseError::SourceChanged(source_path.to_path_buf()));
     }
 
@@ -199,31 +232,116 @@ fn initialize_case_contents(
     Ok(state.clone())
 }
 
-fn validate_source_file(path: &Path) -> Result<PathBuf, InitCaseError> {
+fn validate_and_classify_source(path: &Path) -> Result<(PathBuf, SourceKind), InitCaseError> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
         return Err(InitCaseError::InvalidSourceFile(path.to_path_buf()));
     }
     let canonical_path = fs::canonicalize(path)?;
-    if !fs::metadata(&canonical_path)?.is_file() {
-        return Err(InitCaseError::InvalidSourceFile(canonical_path));
+    let canonical_meta = fs::metadata(&canonical_path)?;
+    if canonical_meta.is_dir() {
+        return Ok((canonical_path, SourceKind::Directory));
     }
-    Ok(canonical_path)
+    if canonical_meta.is_file() {
+        let kind = match detect_archive_format(&canonical_path) {
+            Some(fmt) => SourceKind::Archive(fmt),
+            None => SourceKind::SingleFile,
+        };
+        return Ok((canonical_path, kind));
+    }
+    Err(InitCaseError::InvalidSourceFile(canonical_path))
 }
 
-fn archive_format(path: &Path) -> Result<ArchiveFormat, InitCaseError> {
+fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        Ok(ArchiveFormat::TarGz)
+        Some(ArchiveFormat::TarGz)
     } else if name.ends_with(".tar") {
-        Ok(ArchiveFormat::Tar)
+        Some(ArchiveFormat::Tar)
     } else {
-        Err(InitCaseError::UnsupportedArchiveFormat(path.to_path_buf()))
+        None
     }
+}
+
+fn compute_source_sha256(path: &Path, kind: &SourceKind) -> Result<String, InitCaseError> {
+    match kind {
+        SourceKind::Archive(_) | SourceKind::SingleFile => Ok(sha256_file(path)?),
+        SourceKind::Directory => {
+            use sha2::{Digest, Sha256};
+            let mut entries = Vec::new();
+            collect_dir_hashes(path, path, &mut entries)?;
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut hasher = Sha256::new();
+            for (rel, digest) in entries {
+                hasher.update(rel.as_bytes());
+                hasher.update(b":");
+                hasher.update(digest.as_bytes());
+                hasher.update(b"\n");
+            }
+            Ok(format!("{:x}", hasher.finalize()))
+        }
+    }
+}
+
+fn collect_dir_hashes(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), InitCaseError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_dir_hashes(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, sha256_file(&path)?));
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_bounded(
+    src: &Path,
+    dst: &Path,
+    limits: ExtractionLimits,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), InitCaseError> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            copy_dir_bounded(&src_path, &dst_path, limits, entries, total_bytes)?;
+        } else if meta.is_file() {
+            *entries += 1;
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *entries > limits.max_entries || *total_bytes > limits.max_total_bytes {
+                return Err(InitCaseError::InvalidSourceFile(src_path));
+            }
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,22 +462,60 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_extension_before_creating_case() {
+    fn accepts_single_non_archive_file_and_hashes_it() {
         let directory = tempdir().unwrap();
-        let source = directory.path().join("source.txt");
-        fs::write(&source, b"not an archive").unwrap();
+        let source = directory.path().join("auth.log");
+        fs::write(&source, b"Failed password for root\n").unwrap();
+        let expected_sha = sha256_file(&source).unwrap();
         let vault = CaseVault::new(directory.path().join("cases"));
 
-        assert!(matches!(
-            init_case(
-                &vault,
-                "CASE-003",
-                &source,
-                ExecutionMode::Manual,
-                InitCaseOptions::default()
-            ),
-            Err(InitCaseError::UnsupportedArchiveFormat(_))
-        ));
-        assert!(!directory.path().join("cases").exists());
+        let state = init_case(
+            &vault,
+            "CASE-003",
+            &source,
+            ExecutionMode::Manual,
+            InitCaseOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(state.evidence_manifest[0].sha256, expected_sha);
+        assert_eq!(
+            fs::read(
+                directory
+                    .path()
+                    .join("cases/CASE-003/workspace/extracted/ART-01/auth.log")
+            )
+            .unwrap(),
+            b"Failed password for root\n"
+        );
+    }
+
+    #[test]
+    fn accepts_directory_source_and_copies_files() {
+        let directory = tempdir().unwrap();
+        let src_dir = directory.path().join("evidence_dir");
+        fs::create_dir_all(src_dir.join("var/log")).unwrap();
+        fs::write(src_dir.join("var/log/auth.log"), b"ssh event\n").unwrap();
+        let vault = CaseVault::new(directory.path().join("cases"));
+
+        let state = init_case(
+            &vault,
+            "CASE-004",
+            &src_dir,
+            ExecutionMode::Manual,
+            InitCaseOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(state.evidence_manifest.len(), 1);
+        assert_eq!(
+            fs::read(
+                directory
+                    .path()
+                    .join("cases/CASE-004/workspace/extracted/ART-01/var/log/auth.log")
+            )
+            .unwrap(),
+            b"ssh event\n"
+        );
     }
 }

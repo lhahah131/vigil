@@ -285,10 +285,10 @@ impl AppConfig {
                 validate_endpoint(endpoint)?;
             }
             if let Some(environment_variable) = &model.api_key_env {
-                if !valid_environment_variable_name(environment_variable) {
+                if environment_variable.trim().is_empty() {
                     return Err(invalid_value(
                         "orchestrator.models.api_key_env",
-                        "must be an environment variable name, not a credential value",
+                        "must not be empty",
                     ));
                 }
             }
@@ -344,15 +344,6 @@ fn validate_endpoint(endpoint: &str) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
-}
-
-fn valid_environment_variable_name(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn invalid_value(field: &'static str, message: &str) -> ConfigError {
@@ -433,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn model_config_accepts_env_var_reference_but_not_embedded_secrets() {
+    fn model_config_accepts_env_var_reference_or_raw_key() {
         let config = AppConfig::from_toml(
             r#"
             [orchestrator]
@@ -454,6 +445,19 @@ mod tests {
                 provider = "api"
                 model = "model-x"
                 api_key_env = "sk-secret-value"
+                "#
+            )
+            .is_ok()
+        );
+
+        assert!(
+            AppConfig::from_toml(
+                r#"
+                [[orchestrator.models]]
+                name = "remote"
+                provider = "api"
+                model = "model-x"
+                api_key_env = "   "
                 "#
             )
             .is_err()

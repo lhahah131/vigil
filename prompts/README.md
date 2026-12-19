@@ -1,6 +1,6 @@
-# Prompt Guides for `vps-forensic-mcp`
+# Prompt Guides for `vigil` (`vps-forensic-mcp`)
 
-This folder contains concise prompt templates to guide AI agents to call `vps-forensic-mcp` MCP tools with the proper phase order, role isolation, and guardrails.
+This folder contains concise prompt templates to guide AI agents to call the `vigil` MCP server (`vigil mcp-server`, package `vps-forensic-mcp`) with the proper phase order, role isolation, and guardrails.
 
 | File | When to use |
 |---|---|
@@ -11,5 +11,5 @@ This folder contains concise prompt templates to guide AI agents to call `vps-fo
 ## General Rules (Mandatory)
 - Always use the same `case_id` throughout the session.
 - Never request or read raw logs/files in full; rely on `get_delta_findings` and `deep_inspect`.
-- Respect guardrail errors (`TOOL_NOT_ALLOWED`, `BUDGET_EXCEEDED`, `INVALID_REF_FINDING`) and the `allowed_tools` list returned by the server.
+- Respect guardrail errors (`TOOL_NOT_ALLOWED`, `BUDGET_EXCEEDED`, `INVALID_STATE`, `TRANSITION_REJECTED`, `AGENT_EXEC_ERROR`) and the `allowed_tools` list returned by the server.
 - Never treat an `unavailable` external tool as a clean result; report it explicitly.

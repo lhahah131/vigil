@@ -1,0 +1,12 @@
+{
+  "name": "vigil-forensics",
+  "displayName": "Vigil Forensics",
+  "version": "0.1.0",
+  "description": "Read-only Linux VPS DFIR MCP server and skill for triage, deep system dissection, and UTC timeline export.",
+  "repository": "https://github.com/lhahah131/vigil",
+  "suggestedPrompts": [
+    "Investigate /mnt/d/evidence/vps-01.tar.gz as case_id INC-01 using vigil-forensics",
+    "Check available forensic tools (yara, fls, icat, vol) with vigil capabilities",
+    "Run triage across logs, code, and OS persistence and export UTC timeline to JSON"
+  ]
+}

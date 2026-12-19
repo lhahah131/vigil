@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::agents::llm_client::{chat_with_model, verify_model_mesh};
+use crate::agents::llm_client::{chat_with_model, fetch_openrouter_free_models, verify_model_mesh};
 use crate::agents::manager::{fetch_delta_findings, run_triage_for_role, synthesize_and_export};
 use crate::core::case_state::{CasePhase, CaseState, ExecutionMode, Role, RoleStatus};
 use crate::core::case_vault::CaseVault;
@@ -19,10 +19,11 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show available slash commands"),
     ("/mcp", "Show MCP server JSON config for clients"),
     ("/config", "Show config path and API/Ollama models"),
-    ("/add-model", "Register a new API or Ollama model"),
+    ("/add-model", "Register a new API, OpenRouter free, or Ollama model"),
+    ("/free-models", "Auto-detect live free OpenRouter models and switch"),
     ("/capabilities", "Detect yara, fls, icat, and vol in PATH"),
     ("/mesh-test", "Handshake all models in [[orchestrator.models]]"),
-    ("/init-case <id> <archive>", "Initialize case from .tar/.tar.gz/.tgz"),
+    ("/init-case <id> <path>", "Initialize case from archive, file, or folder"),
     ("/advance <triage|deep_dive|synthesis>", "Advance active case phase (Manager)"),
     ("/triage <log_surgeon|code_surgeon|os_surgeon>", "Run native triage scan for a surgeon"),
     ("/delta", "Fetch unseen findings and mark delivered"),
@@ -124,14 +125,18 @@ pub fn run_interactive_shell(
 
     print_header(&session, &mut stdout)?;
 
+    let mut history: Vec<String> = Vec::new();
     loop {
         writeln!(stdout, "\x1b[90m{}\x1b[0m", "─".repeat(72))?;
-        let Some(line) = read_interactive_line(SLASH_COMMANDS, &mut stdout)? else {
+        let Some(line) = read_interactive_line(SLASH_COMMANDS, &history, &mut stdout)? else {
             break;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if history.last().map(String::as_str) != Some(trimmed) {
+            history.push(trimmed.to_string());
         }
 
         if trimmed == "/" {
@@ -181,7 +186,7 @@ fn print_header<W: Write>(session: &ShellSession, out: &mut W) -> io::Result<()>
     )?;
     writeln!(
         out,
-        "  \x1b[38;5;26m  ▀███▀  \x1b[0m  \x1b[90mType `/` for commands, or prompt directly.\x1b[0m"
+        "  \x1b[38;5;26m  ▀███▀  \x1b[0m  \x1b[90m`/` menu · `↑/↓` history · `esc` clear · `ctrl+c` exit\x1b[0m"
     )?;
     writeln!(out)?;
     writeln!(out, "  {}", session.format_status_bar())?;
@@ -238,6 +243,7 @@ fn handle_slash_command<W: Write>(
             }
         }
         "/add-model" => handle_add_model(session, out)?,
+        "/free-models" => handle_free_models(session, out)?,
         "/clear" => {
             write!(out, "\x1b[2J\x1b[H")?;
             print_header(session, out)?;
@@ -298,28 +304,40 @@ fn handle_slash_command<W: Write>(
             None => handle_model_panel(session, out)?,
         },
         "/init-case" => {
-            if parts.len() < 3 {
-                writeln!(out, "  \x1b[33musage:\x1b[0m /init-case <case_id> <archive_path>")?;
+            let (case_id, expanded) = if parts.len() >= 3 {
+                let raw = parts[2..].join(" ");
+                let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
+                (parts[1].to_string(), expand_home_path(cleaned))
+            } else if parts.len() == 2 {
+                let cleaned = parts[1].trim().trim_matches('"').trim_matches('\'');
+                let p = expand_home_path(cleaned);
+                (auto_case_id_for_path(&p), p)
+            } else {
+                writeln!(
+                    out,
+                    "  \x1b[33musage:\x1b[0m /init-case <path>  or  /init-case <case_id> <path>"
+                )?;
                 return Ok(true);
-            }
+            };
             let opts = InitCaseOptions {
                 max_calls: session.config.orchestrator.tool_budget.max_calls,
                 extraction_limits: session.config.extraction_limits().unwrap_or_default(),
             };
-            match init_case(&session.vault, parts[1], PathBuf::from(parts[2]), session.mode, opts) {
+            match init_case(&session.vault, &case_id, &expanded, session.mode, opts) {
                 Ok(state) => {
-                    writeln!(out, "  initialized case '{}' in {:?}", state.case_id, state.current_phase)?;
+                    log_agent_event(
+                        out,
+                        "manager",
+                        &format!("loaded '{}' as case '{}' ({:?})", expanded.display(), state.case_id, state.current_phase),
+                    )?;
                     session.active_case = Some(state);
                 }
                 Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
             }
         }
         "/advance" => {
-            if !confirm_action(session, "advance_phase", "manager", out)? {
-                return Ok(true);
-            }
             let Some(case) = session.active_case.as_mut() else {
-                writeln!(out, "  \x1b[31merror:\x1b[0m no active case; run /init-case first")?;
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case; run /init-case or mention a file path in chat")?;
                 return Ok(true);
             };
             let next = match parts.get(1).copied() {
@@ -329,10 +347,28 @@ fn handle_slash_command<W: Write>(
                     case.role_status.manager.status = RoleStatus::Completed;
                     CasePhase::Synthesis
                 }
+                None => match select_menu("Advance Phase", &["triage", "deep_dive", "synthesis"], out)? {
+                    Some(0) => CasePhase::Triage,
+                    Some(1) => CasePhase::DeepDive,
+                    Some(2) => {
+                        case.role_status.manager.status = RoleStatus::Completed;
+                        CasePhase::Synthesis
+                    }
+                    _ => {
+                        writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
+                        return Ok(true);
+                    }
+                },
                 _ => {
                     writeln!(out, "  \x1b[33musage:\x1b[0m /advance <triage|deep_dive|synthesis>")?;
                     return Ok(true);
                 }
+            };
+            if !confirm_action(session, "advance_phase", "manager", out)? {
+                return Ok(true);
+            }
+            let Some(case) = session.active_case.as_mut() else {
+                return Ok(true);
             };
             match advance_phase(case, next, Role::Manager) {
                 Ok(()) => {
@@ -343,35 +379,60 @@ fn handle_slash_command<W: Write>(
             }
         }
         "/triage" => {
-            let role_name = parts.get(1).copied().unwrap_or("");
-            let role = match role_name {
-                "log_surgeon" => Role::LogSurgeon,
-                "code_surgeon" => Role::CodeSurgeon,
-                "os_surgeon" => Role::OsSurgeon,
+            let roles: Vec<(&str, Role)> = match parts.get(1).copied() {
+                Some("log_surgeon") => vec![("log_surgeon", Role::LogSurgeon)],
+                Some("code_surgeon") => vec![("code_surgeon", Role::CodeSurgeon)],
+                Some("os_surgeon") => vec![("os_surgeon", Role::OsSurgeon)],
+                None => match select_menu(
+                    "Run Triage Scan",
+                    &["all surgeons", "log_surgeon", "code_surgeon", "os_surgeon"],
+                    out,
+                )? {
+                    Some(0) => vec![
+                        ("log_surgeon", Role::LogSurgeon),
+                        ("code_surgeon", Role::CodeSurgeon),
+                        ("os_surgeon", Role::OsSurgeon),
+                    ],
+                    Some(1) => vec![("log_surgeon", Role::LogSurgeon)],
+                    Some(2) => vec![("code_surgeon", Role::CodeSurgeon)],
+                    Some(3) => vec![("os_surgeon", Role::OsSurgeon)],
+                    _ => {
+                        writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
+                        return Ok(true);
+                    }
+                },
                 _ => {
                     writeln!(out, "  \x1b[33musage:\x1b[0m /triage <log_surgeon|code_surgeon|os_surgeon>")?;
                     return Ok(true);
                 }
             };
-            if !confirm_action(session, "run_triage_scan", role_name, out)? {
+            if session.active_case.is_none() {
+                writeln!(out, "  \x1b[31merror:\x1b[0m no active case; run /init-case or mention a file path in chat")?;
                 return Ok(true);
             }
-            let Some(case) = session.active_case.as_mut() else {
-                writeln!(out, "  \x1b[31merror:\x1b[0m no active case")?;
-                return Ok(true);
-            };
-            log_agent_event(out, role_name, "scanning assigned evidence scope...")?;
-            match run_triage_for_role(&session.vault, case, role, None) {
-                Ok(res) => log_agent_event(
-                    out,
-                    role_name,
-                    &format!(
-                        "triage complete: {} added, {} duplicates skipped",
-                        res.added_ids.len(),
-                        res.duplicates_skipped
-                    ),
-                )?,
-                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            for (role_name, role) in roles {
+                if !confirm_action(session, "run_triage_scan", role_name, out)? {
+                    continue;
+                }
+                let Some(case) = session.active_case.as_mut() else {
+                    break;
+                };
+                if case.current_phase == CasePhase::Init {
+                    let _ = advance_phase(case, CasePhase::Triage, Role::Manager);
+                }
+                log_agent_event(out, role_name, "scanning assigned evidence scope...")?;
+                match run_triage_for_role(&session.vault, case, role, None) {
+                    Ok(res) => log_agent_event(
+                        out,
+                        role_name,
+                        &format!(
+                            "triage complete: {} added, {} duplicates skipped",
+                            res.added_ids.len(),
+                            res.duplicates_skipped
+                        ),
+                    )?,
+                    Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+                }
             }
         }
         "/delta" => {
@@ -389,16 +450,25 @@ fn handle_slash_command<W: Write>(
             }
         }
         "/export" => {
+            let fmt = match parts.get(1).copied() {
+                Some("csv") => TimelineFormat::Csv,
+                Some("json") => TimelineFormat::Json,
+                None => match select_menu("Export UTC Timeline Format", &["json", "csv"], out)? {
+                    Some(0) => TimelineFormat::Json,
+                    Some(1) => TimelineFormat::Csv,
+                    _ => {
+                        writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
+                        return Ok(true);
+                    }
+                },
+                _ => TimelineFormat::Json,
+            };
             if !confirm_action(session, "export_utc_timeline", "manager", out)? {
                 return Ok(true);
             }
             let Some(case) = session.active_case.as_mut() else {
                 writeln!(out, "  \x1b[31merror:\x1b[0m no active case")?;
                 return Ok(true);
-            };
-            let fmt = match parts.get(1).copied() {
-                Some("csv") => TimelineFormat::Csv,
-                _ => TimelineFormat::Json,
             };
             log_agent_event(out, "manager", "exporting sorted UTC timeline...")?;
             match synthesize_and_export(&session.vault, case, fmt) {
@@ -412,6 +482,9 @@ fn handle_slash_command<W: Write>(
 }
 
 fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W) -> io::Result<()> {
+    if session.active_case.is_none() {
+        auto_attach_case_from_prompt(session, prompt, out)?;
+    }
     if session.config.orchestrator.manager_model.is_some() {
         return run_orchestrated_prompt(session, prompt, out);
     }
@@ -423,6 +496,30 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
         return Ok(());
     };
 
+    let mut evidence_context = String::new();
+    if let Some(case) = session.active_case.as_mut() {
+        if case.current_phase == CasePhase::Init {
+            let _ = advance_phase(case, CasePhase::Triage, Role::Manager);
+            for role in [Role::LogSurgeon, Role::CodeSurgeon, Role::OsSurgeon] {
+                let _ = run_triage_for_role(&session.vault, case, role, None);
+            }
+        }
+        if !case.findings.is_empty() {
+            let lines: Vec<String> = case
+                .findings
+                .iter()
+                .take(25)
+                .map(|f| format!("- [{}] ({:?}) {}: {}", f.finding_id, f.reported_by, f.category, f.summary))
+                .collect();
+            evidence_context = format!("\n\nCase findings ({}):\n{}", case.case_id, lines.join("\n"));
+        } else if let Some(entry) = case.evidence_manifest.first() {
+            let extracted = session.vault.root().join(&case.case_id).join(&entry.extracted_dir);
+            if let Some(preview) = read_first_file_preview(&extracted, 4096) {
+                evidence_context = format!("\n\nEvidence preview ({}):\n{}", entry.source_path.display(), preview);
+            }
+        }
+    }
+
     let system_prompt = match &session.active_case {
         Some(case) => format!(
             "You are a Linux VPS DFIR assistant. Active case: {}, phase: {:?}, findings: {}. Keep answers concise and technical.",
@@ -432,9 +529,14 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
         ),
         None => "You are a Linux VPS DFIR assistant. No case is loaded yet. Keep answers concise.".to_string(),
     };
+    let full_prompt = if evidence_context.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}{evidence_context}")
+    };
 
     let timeout = session.config.sandbox.subprocess_timeout_secs;
-    match chat_with_model(&model, &system_prompt, prompt, timeout) {
+    match chat_with_model(&model, &system_prompt, &full_prompt, timeout) {
         Ok(res) => {
             session.session_tokens = session.session_tokens.saturating_add(res.total_tokens);
             writeln!(out, "\n{}\n", res.reply.trim())?;
@@ -451,6 +553,133 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
 
 pub(crate) fn log_agent_event<W: Write>(out: &mut W, role: &str, message: &str) -> io::Result<()> {
     writeln!(out, "  \x1b[35m[{role}]\x1b[0m {message}")
+}
+
+fn auto_attach_case_from_prompt<W: Write>(
+    session: &mut ShellSession,
+    prompt: &str,
+    out: &mut W,
+) -> io::Result<()> {
+    let Some(path) = detect_existing_path(prompt) else {
+        return Ok(());
+    };
+    let stem = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "case".to_string());
+    let slug: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '-' })
+        .take(16)
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 10000)
+        .unwrap_or(0);
+    let case_id = format!("AUTO-{}-{ts}", slug.trim_matches('-'));
+    let opts = InitCaseOptions {
+        max_calls: session.config.orchestrator.tool_budget.max_calls,
+        extraction_limits: session.config.extraction_limits().unwrap_or_default(),
+    };
+    match init_case(&session.vault, &case_id, &path, session.mode, opts) {
+        Ok(state) => {
+            log_agent_event(
+                out,
+                "manager",
+                &format!("auto-loaded '{}' as case '{}'", path.display(), state.case_id),
+            )?;
+            session.active_case = Some(state);
+        }
+        Err(err) => {
+            writeln!(out, "  \x1b[33m└ auto-init skipped:\x1b[0m {err}")?;
+        }
+    }
+    Ok(())
+}
+
+fn detect_existing_path(prompt: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for quote in ['"', '\''] {
+        let mut rest = prompt;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find(quote) {
+                candidates.push(after[..end].trim());
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    for tok in prompt.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if cleaned.contains('/') || cleaned.starts_with("~/") || cleaned.contains('\\') {
+            candidates.push(cleaned);
+        }
+    }
+    for cand in candidates {
+        let path = if let Some(rest) = cand.strip_prefix("~/") {
+            dirs::home_dir().map(|h| h.join(rest))
+        } else {
+            Some(PathBuf::from(cand))
+        };
+        if let Some(p) = path
+            && p.exists()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn auto_case_id_for_path(path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "case".to_string());
+    let slug: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '-' })
+        .take(16)
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 10000)
+        .unwrap_or(0);
+    format!("AUTO-{}-{ts}", slug.trim_matches('-'))
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn read_first_file_preview(dir: &std::path::Path, max_bytes: usize) -> Option<String> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let slice = &bytes[..bytes.len().min(max_bytes)];
+                return Some(String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn confirm_action<W: Write>(
@@ -576,6 +805,50 @@ fn prompt_field_default<W: Write>(
     }
 }
 
+fn handle_free_models<W: Write>(session: &mut ShellSession, out: &mut W) -> io::Result<()> {
+    let timeout = session.config.sandbox.subprocess_timeout_secs;
+    writeln!(out, "  \x1b[90mfetching live free models from OpenRouter...\x1b[0m")?;
+    let models = match fetch_openrouter_free_models(timeout) {
+        Ok(list) => list,
+        Err(err) => {
+            writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?;
+            return Ok(());
+        }
+    };
+    let refs: Vec<&str> = models.iter().map(String::as_str).collect();
+    let Some(idx) = select_menu("Select Free OpenRouter Model", &refs, out)? else {
+        writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
+        return Ok(());
+    };
+    let chosen = models[idx].clone();
+
+    if let Some(active) = session.config.orchestrator.models.get_mut(session.active_model_index) {
+        active.model = chosen.clone();
+        if active.endpoint.as_deref().unwrap_or("").is_empty() {
+            active.endpoint = Some("https://openrouter.ai/api/v1".to_string());
+        }
+        let active_name = active.name.clone();
+        save_config_quietly(&session.config);
+        writeln!(out, "  \x1b[90m└\x1b[0m switched '{active_name}' to \x1b[36m{chosen}\x1b[0m (saved)")?;
+    } else {
+        let key_raw = prompt_field_default(out, "OpenRouter API key (or env var)", Some("OPENROUTER_API_KEY"))?;
+        let api_key_env = if key_raw.is_empty() { None } else { Some(key_raw) };
+        session.config.orchestrator.models.push(ModelConfig {
+            name: "openrouter-free".to_string(),
+            provider: crate::core::config::ModelProvider::Api,
+            model: chosen.clone(),
+            endpoint: Some("https://openrouter.ai/api/v1".to_string()),
+            api_key_env,
+            context_window: None,
+            effort: Some(EffortLevel::Medium),
+        });
+        session.active_model_index = session.config.orchestrator.models.len() - 1;
+        save_config_quietly(&session.config);
+        writeln!(out, "  \x1b[90m└\x1b[0m saved 'openrouter-free' using \x1b[36m{chosen}\x1b[0m")?;
+    }
+    Ok(())
+}
+
 fn handle_add_model<W: Write>(session: &mut ShellSession, out: &mut W) -> io::Result<()> {
     writeln!(out, "  \x1b[90mRegister model (leave Alias empty to cancel)\x1b[0m")?;
     let name = prompt_field_default(out, "Alias name (e.g. cloud-gpt)", None)?;
@@ -584,36 +857,56 @@ fn handle_add_model<W: Write>(session: &mut ShellSession, out: &mut W) -> io::Re
         return Ok(());
     }
 
-    let provider = match select_menu(
+    let (provider, is_openrouter_free) = match select_menu(
         "Select Provider",
-        &["api (OpenAI-compatible)", "ollama (local)"],
+        &[
+            "openrouter-free (auto-detect free models)",
+            "api (OpenAI-compatible)",
+            "ollama (local)",
+        ],
         out,
     )? {
-        Some(0) => crate::core::config::ModelProvider::Api,
-        Some(1) => crate::core::config::ModelProvider::Ollama,
+        Some(0) => (crate::core::config::ModelProvider::Api, true),
+        Some(1) => (crate::core::config::ModelProvider::Api, false),
+        Some(2) => (crate::core::config::ModelProvider::Ollama, false),
         _ => {
             writeln!(out, "  \x1b[33m└ cancelled\x1b[0m")?;
             return Ok(());
         }
     };
 
-    let (default_model, default_ep, default_key) = match provider {
-        crate::core::config::ModelProvider::Api => {
-            ("gpt-4o-mini", "https://api.openai.com", Some("OPENAI_API_KEY"))
-        }
-        crate::core::config::ModelProvider::Ollama => ("llama3", "http://127.0.0.1:11434", None),
-    };
-
-    let model = prompt_field_default(out, "Model ID", Some(default_model))?;
-    let ep_raw = prompt_field_default(out, "Endpoint URL", Some(default_ep))?;
-    let endpoint = if ep_raw.is_empty() { None } else { Some(ep_raw) };
-
-    let api_key_env = match default_key {
-        Some(def) => {
-            let key_raw = prompt_field_default(out, "API key env var", Some(def))?;
-            if key_raw.is_empty() { None } else { Some(key_raw) }
-        }
-        None => None,
+    let (model, endpoint, api_key_env) = if is_openrouter_free {
+        let timeout = session.config.sandbox.subprocess_timeout_secs;
+        let chosen = match fetch_openrouter_free_models(timeout) {
+            Ok(list) => {
+                let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                select_menu("Select Free OpenRouter Model", &refs, out)?
+                    .map(|i| list[i].clone())
+                    .unwrap_or_else(|| "openrouter/free".to_string())
+            }
+            Err(_) => "openrouter/free".to_string(),
+        };
+        let key_raw = prompt_field_default(out, "API key (or env var name)", Some("OPENROUTER_API_KEY"))?;
+        let key = if key_raw.is_empty() { None } else { Some(key_raw) };
+        (chosen, Some("https://openrouter.ai/api/v1".to_string()), key)
+    } else {
+        let (default_model, default_ep, default_key) = match provider {
+            crate::core::config::ModelProvider::Api => {
+                ("gpt-4o-mini", "https://api.openai.com", Some("OPENAI_API_KEY"))
+            }
+            crate::core::config::ModelProvider::Ollama => ("llama3", "http://127.0.0.1:11434", None),
+        };
+        let model = prompt_field_default(out, "Model ID", Some(default_model))?;
+        let ep_raw = prompt_field_default(out, "Endpoint URL", Some(default_ep))?;
+        let endpoint = if ep_raw.is_empty() { None } else { Some(ep_raw) };
+        let api_key_env = match default_key {
+            Some(def) => {
+                let key_raw = prompt_field_default(out, "API key (or env var name)", Some(def))?;
+                if key_raw.is_empty() { None } else { Some(key_raw) }
+            }
+            None => None,
+        };
+        (model, endpoint, api_key_env)
     };
 
     let context_window = loop {

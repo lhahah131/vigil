@@ -1,0 +1,7 @@
+{
+  "name": "vigil",
+  "description": "Read-only Linux VPS DFIR MCP server & investigation skill (logs, webshells, persistence, UTC timeline).",
+  "version": "0.1.0",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

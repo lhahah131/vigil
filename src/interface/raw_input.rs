@@ -17,17 +17,19 @@ pub(crate) fn matching_commands<'a>(
 
 pub(crate) fn read_interactive_line(
     commands: &[(&str, &str)],
+    history: &[String],
     out: &mut impl Write,
 ) -> io::Result<Option<String>> {
     #[cfg(unix)]
     {
         if let Ok(guard) = RawTermGuard::enable() {
-            let res = read_line_raw(commands, out);
+            let res = read_line_raw(commands, history, out);
             drop(guard);
             return res;
         }
     }
 
+    let _ = history;
     write!(out, "\x1b[1;36m>\x1b[0m ")?;
     out.flush()?;
     let mut line = String::new();
@@ -77,11 +79,14 @@ impl Drop for RawTermGuard {
 #[cfg(unix)]
 fn read_line_raw(
     commands: &[(&str, &str)],
+    history: &[String],
     out: &mut impl Write,
 ) -> io::Result<Option<String>> {
     let mut stdin = io::stdin().lock();
     let mut buffer = String::new();
     let mut selected: usize = 0;
+    let mut history_idx: Option<usize> = None;
+    let mut draft = String::new();
 
     render_prompt_and_menu(&buffer, selected, commands, out)?;
 
@@ -98,6 +103,12 @@ fn read_line_raw(
                     let matches = matching_commands(commands, &buffer);
                     if let Some((cmd, _)) = matches.get(selected) {
                         let base_cmd = cmd.split_whitespace().next().unwrap_or(cmd);
+                        if base_cmd == "/init-case" {
+                            buffer = format!("{base_cmd} ");
+                            selected = 0;
+                            render_prompt_and_menu(&buffer, selected, commands, out)?;
+                            continue;
+                        }
                         if buffer == "/" || base_cmd != buffer {
                             buffer = base_cmd.to_string();
                         }
@@ -119,6 +130,7 @@ fn read_line_raw(
             0x7f | 0x08 => {
                 buffer.pop();
                 selected = 0;
+                history_idx = None;
             }
             b'\t' => {
                 if buffer.starts_with('/') {
@@ -131,6 +143,7 @@ fn read_line_raw(
                             base_cmd.to_string()
                         };
                         selected = 0;
+                        history_idx = None;
                     }
                 }
             }
@@ -138,25 +151,61 @@ fn read_line_raw(
                 let mut seq = [0u8; 2];
                 if stdin.read(&mut seq[0..1]).unwrap_or(0) == 1 && seq[0] == b'[' {
                     if stdin.read(&mut seq[1..2]).unwrap_or(0) == 1 {
-                        let matches_len = matching_commands(commands, &buffer).len().max(1);
-                        match seq[1] {
-                            b'A' => {
-                                selected = selected.checked_sub(1).unwrap_or(matches_len - 1);
+                        let menu_open = buffer.starts_with('/')
+                            && !buffer.contains(' ')
+                            && !matching_commands(commands, &buffer).is_empty();
+                        if menu_open && history_idx.is_none() {
+                            let matches_len = matching_commands(commands, &buffer).len().max(1);
+                            match seq[1] {
+                                b'A' => {
+                                    selected = selected.checked_sub(1).unwrap_or(matches_len - 1);
+                                }
+                                b'B' => {
+                                    selected = (selected + 1) % matches_len;
+                                }
+                                _ => {}
                             }
-                            b'B' => {
-                                selected = (selected + 1) % matches_len;
+                        } else if !history.is_empty() {
+                            match seq[1] {
+                                b'A' => {
+                                    let next = match history_idx {
+                                        None => {
+                                            draft = buffer.clone();
+                                            history.len() - 1
+                                        }
+                                        Some(i) => i.saturating_sub(1),
+                                    };
+                                    history_idx = Some(next);
+                                    buffer = history[next].clone();
+                                    selected = 0;
+                                }
+                                b'B' => {
+                                    if let Some(i) = history_idx {
+                                        if i + 1 < history.len() {
+                                            let next = i + 1;
+                                            history_idx = Some(next);
+                                            buffer = history[next].clone();
+                                        } else {
+                                            history_idx = None;
+                                            buffer = draft.clone();
+                                        }
+                                        selected = 0;
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 } else {
                     buffer.clear();
                     selected = 0;
+                    history_idx = None;
                 }
             }
             ch if (0x20..=0x7e).contains(&ch) => {
                 buffer.push(ch as char);
                 selected = 0;
+                history_idx = None;
             }
             _ => {}
         }
@@ -172,9 +221,13 @@ fn render_prompt_and_menu(
     commands: &[(&str, &str)],
     out: &mut impl Write,
 ) -> io::Result<()> {
-    write!(out, "\r\x1b[J\x1b[1;36m>\x1b[0m {buffer}")?;
+    let rendered = format_prompt_buffer(buffer);
+    write!(out, "\r\x1b[J\x1b[1;36m>\x1b[0m {rendered}")?;
 
-    let mut rows_below = 0usize;
+    writeln!(out)?;
+    let mut rows_below = 1usize;
+    write!(out, "\x1b[90m{}\x1b[0m", "─".repeat(72))?;
+
     if buffer.starts_with('/') && !buffer.contains(' ') {
         let matches = matching_commands(commands, buffer);
         if !matches.is_empty() {
@@ -182,10 +235,6 @@ fn render_prompt_and_menu(
             let clamped = selected.min(total - 1);
             let win_start = clamped.saturating_sub(MAX_VISIBLE_ITEMS - 1);
             let win_end = (win_start + MAX_VISIBLE_ITEMS).min(total);
-
-            writeln!(out)?;
-            rows_below += 1;
-            write!(out, "\x1b[90m{}\x1b[0m", "─".repeat(68))?;
 
             if win_start > 0 {
                 writeln!(out)?;
@@ -245,9 +294,24 @@ fn clear_menu(out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
+fn format_prompt_buffer(buffer: &str) -> String {
+    if !buffer.starts_with('/') {
+        return buffer.to_string();
+    }
+    match buffer.find(char::is_whitespace) {
+        Some(idx) => {
+            let (cmd, rest) = buffer.split_at(idx);
+            format!("\x1b[1;38;5;39m{cmd}\x1b[0m{rest}")
+        }
+        None => format!("\x1b[1;38;5;39m{buffer}\x1b[0m"),
+    }
+}
+
 #[cfg(unix)]
 fn clear_menu_and_commit(buffer: &str, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "\r\x1b[J\x1b[1;36m>\x1b[0m {buffer}")?;
+    let rendered = format_prompt_buffer(buffer);
+    writeln!(out, "\r\x1b[J\x1b[1;36m>\x1b[0m {rendered}")?;
+    writeln!(out, "\x1b[90m{}\x1b[0m", "─".repeat(72))?;
     out.flush()
 }
 
@@ -262,5 +326,18 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].0, "/triage");
         assert_eq!(matching_commands(&cmds, "/").len(), 3);
+    }
+
+    #[test]
+    fn highlights_slash_command_token_only() {
+        assert_eq!(format_prompt_buffer("hello"), "hello");
+        assert_eq!(
+            format_prompt_buffer("/init-case"),
+            "\x1b[1;38;5;39m/init-case\x1b[0m"
+        );
+        assert_eq!(
+            format_prompt_buffer("/init-case /home/user/report.txt"),
+            "\x1b[1;38;5;39m/init-case\x1b[0m /home/user/report.txt"
+        );
     }
 }

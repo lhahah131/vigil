@@ -125,14 +125,49 @@ pub fn verify_model_mesh(config: &AppConfig, mut state: Option<&mut CaseState>) 
     }
 }
 
-pub fn ping_model(model: &ModelConfig, timeout_secs: u64) -> Result<String, LlmClientError> {
-    let api_key = match &model.api_key_env {
-        Some(var_name) => Some(
-            env::var(var_name)
-                .map_err(|_| LlmClientError::MissingApiKeyEnv(var_name.clone()))?,
-        ),
-        None => None,
+fn resolve_api_key(model: &ModelConfig) -> Result<Option<String>, LlmClientError> {
+    let Some(raw) = model
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
     };
+    if let Ok(val) = env::var(raw) {
+        return Ok(Some(val));
+    }
+    if looks_like_raw_api_key(raw) {
+        return Ok(Some(raw.to_string()));
+    }
+    Err(LlmClientError::MissingApiKeyEnv(raw.to_string()))
+}
+
+fn looks_like_raw_api_key(value: &str) -> bool {
+    value.starts_with("sk-")
+        || value.starts_with("AIza")
+        || value.starts_with("gsk_")
+        || value.starts_with("xai-")
+        || value.starts_with("Bearer ")
+        || (value.len() >= 24
+            && !value
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+}
+
+fn api_chat_url(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+pub fn ping_model(model: &ModelConfig, timeout_secs: u64) -> Result<String, LlmClientError> {
+    let api_key = resolve_api_key(model)?;
 
     let (url, payload) = match model.provider {
         ModelProvider::Ollama => {
@@ -155,11 +190,7 @@ pub fn ping_model(model: &ModelConfig, timeout_secs: u64) -> Result<String, LlmC
                 .as_deref()
                 .ok_or_else(|| LlmClientError::MissingEndpoint(model.name.clone()))?
                 .trim_end_matches('/');
-            let url = if base.ends_with("/chat/completions") {
-                base.to_string()
-            } else {
-                format!("{base}/v1/chat/completions")
-            };
+            let url = api_chat_url(base);
             let body = json!({
                 "model": model.model,
                 "messages": [{ "role": "user", "content": "Reply with OK" }],
@@ -179,13 +210,7 @@ pub fn chat_with_model(
     user_prompt: &str,
     timeout_secs: u64,
 ) -> Result<LlmChatResult, LlmClientError> {
-    let api_key = match &model.api_key_env {
-        Some(var_name) => Some(
-            env::var(var_name)
-                .map_err(|_| LlmClientError::MissingApiKeyEnv(var_name.clone()))?,
-        ),
-        None => None,
-    };
+    let api_key = resolve_api_key(model)?;
 
     let (url, payload) = match model.provider {
         ModelProvider::Ollama => {
@@ -211,11 +236,7 @@ pub fn chat_with_model(
                 .as_deref()
                 .ok_or_else(|| LlmClientError::MissingEndpoint(model.name.clone()))?
                 .trim_end_matches('/');
-            let url = if base.ends_with("/chat/completions") {
-                base.to_string()
-            } else {
-                format!("{base}/v1/chat/completions")
-            };
+            let url = api_chat_url(base);
             let body = json!({
                 "model": model.model,
                 "messages": [
@@ -332,6 +353,40 @@ fn post_json_via_curl(
 
 fn escape_curl_cfg(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn fetch_openrouter_free_models(timeout_secs: u64) -> Result<Vec<String>, LlmClientError> {
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "--fail-with-body",
+            "--max-time",
+            &timeout_secs.min(20).to_string(),
+            "https://openrouter.ai/api/v1/models",
+        ])
+        .output()
+        .map_err(|err| LlmClientError::HttpClientUnavailable(err.to_string()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(LlmClientError::RequestFailed(stderr.trim().to_string()));
+    }
+
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| LlmClientError::RequestFailed(format!("invalid models JSON: {err}")))?;
+
+    let mut models: Vec<String> = parsed["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| id.ends_with(":free"))
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    models.insert(0, "openrouter/free".to_string());
+    Ok(models)
 }
 
 #[cfg(test)]

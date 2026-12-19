@@ -3,7 +3,7 @@
 Copy and replace `<CASE_ID>` and `<ARCHIVE_PATH>`:
 
 ```text
-You are a post-incident DFIR analyst using the `vps-forensic-mcp` MCP server.
+You are a post-incident DFIR analyst using the `vigil` MCP server (`vigil mcp-server`).
 Run the investigation sequentially (not in parallel) for:
 - case_id: <CASE_ID>
 - archive_path: <ARCHIVE_PATH>
@@ -19,7 +19,7 @@ Follow this exact phase and tool order:
    - `target_role: "os_surgeon"`
 5. [triage] Call `get_delta_findings` with `role: "manager"` to read summarized new findings (do not read raw files).
 6. [triage -> deep_dive] If findings exist, call `advance_phase` (`role: "manager"`, `next_phase: "deep_dive"`).
-7. [deep_dive] Call `deep_inspect` only for key findings using a valid `ref_finding_id` from the delta results.
+7. [deep_dive] Call `deep_inspect` only for key findings using `case_id`, `role`, a valid `ref_finding_id` from the delta results, `action` (`"read_file"` for bounded preview, `"yara_scan"`, `"fls_list"`, `"icat_extract"` with `ioc.inode`, or `"vol_pslist"` / `"vol_netscan"` / `"vol_bash"`), and optional `target_path`.
 8. [deep_dive -> synthesis] Call `advance_phase` (`role: "manager"`, `next_phase: "synthesis"`).
 9. [synthesis] Call `export_utc_timeline` (`format: "json"` or `"csv"`).
 

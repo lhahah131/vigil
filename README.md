@@ -28,8 +28,8 @@ bash scripts/install-tools.sh
 vigil capabilities
 ```
 
-### 3. Connect via MCP
-Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client configuration.
+### 3. Connect via MCP (Multi-AI Plugin)
+Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client configuration, or follow [integrations/README.md](./integrations/README.md) (Claude Desktop, Claude Code, Cursor, VS Code, Antigravity).
 
 ### 4. AI Skill & Prompts
 - **Skill:** [skills/vigil-forensics/SKILL.md](./skills/vigil-forensics/SKILL.md) (on-demand references in `patterns.md` and `references/`).

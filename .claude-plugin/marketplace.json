@@ -1,0 +1,14 @@
+{
+  "name": "vigil-forensics",
+  "owner": {
+    "name": "lhahah131"
+  },
+  "plugins": [
+    {
+      "name": "vigil",
+      "source": "./",
+      "description": "Read-only Linux VPS DFIR MCP server & investigation skill (logs, webshells, persistence, UTC timeline).",
+      "version": "0.1.0"
+    }
+  ]
+}
