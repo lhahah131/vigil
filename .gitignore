@@ -32,3 +32,14 @@ case_state.json
 *.log
 .DS_Store
 Thumbs.db
+
+# IDE & local-only files
+.vscode/
+integrations/vscode/
+.idea/
+*.swp
+NOTES_LOCAL.md
+vigil_notes.md
+.venv/
+__pycache__/
+node_modules/
