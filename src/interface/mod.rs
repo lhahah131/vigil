@@ -1,4 +1,6 @@
 pub mod cli;
+mod decoders;
+mod evidence_inspector;
 pub mod guardrails;
 mod mcp_handlers;
 pub mod mcp_server;

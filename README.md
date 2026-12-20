@@ -38,6 +38,14 @@ Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client 
 ### 5. Configuration (`config.toml`)
 Copy [config.example.toml](./config.example.toml) to `~/.config/vps-forensic-mcp/config.toml` (Linux/WSL) or `%APPDATA%\vps-forensic-mcp\config.toml` (Windows). Store only environment-variable names (`api_key_env`), never raw API keys.
 
+## Operational Notes & Limitations
+- **Cross-OS Compatibility:** All external tools (`yara`, `fls`, `icat`, `vol`, `tesseract-ocr`, `poppler-utils`) are **optional**. Missing tools are reported explicitly as `unavailable` / `TOOL UNAVAILABLE` via `vigil capabilities` and never treated as clean results.
+  - **Linux / WSL (Recommended):** Full native & external tool support; Windows paths (`D:\...`) auto-convert to `/mnt/d/...` on WSL.
+  - **Docker:** Ships with `yara`, `sleuthkit`, `volatility3`, `tesseract-ocr`, and `poppler-utils` pre-installed.
+  - **macOS / Windows Native:** Core Rust triage, SHA-256, magic bytes, and UTC timeline work natively; optional CLI tools must be in `PATH`.
+- **MCP Mode Recommendation:** Use **single-model sequential** ([prompts/single_model.md](./prompts/single_model.md)) as the default for MCP clients (Claude Code, Cursor, Antigravity). Reserve **multi-subagent parallel** for clients that run separate isolated subagents.
+- **Prompt Injection Defense & Scope Transparency:** Evidence previews are wrapped inside `<untrusted_evidence>...</untrusted_evidence>` and treated strictly as inert data. Preview outputs are bounded (marked `[TRUNCATED]` when exceeded) — use targeted `deep_inspect` for large archives and low-and-slow attacks, and always report missing artifacts (e.g., no RAM dump) as blind spots.
+
 ## Running Tests
 ```bash
 cargo test

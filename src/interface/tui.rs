@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::agents::llm_client::{chat_with_model, fetch_openrouter_free_models, verify_model_mesh};
+use crate::agents::llm_client::{fetch_openrouter_free_models, verify_model_mesh};
 use crate::agents::manager::{fetch_delta_findings, run_triage_for_role, synthesize_and_export};
 use crate::core::case_state::{CasePhase, CaseState, ExecutionMode, Role, RoleStatus};
 use crate::core::case_vault::CaseVault;
@@ -11,7 +11,7 @@ use crate::core::state_machine::advance_phase;
 use crate::tools::capability::CapabilitiesReport;
 use crate::tools::timeline::TimelineFormat;
 
-use super::orchestrator::run_orchestrated_prompt;
+use super::orchestrator::{chat_with_fallback, run_orchestrated_prompt};
 use super::raw_input::read_interactive_line;
 use super::ui_widgets::{ModelPanelState, render_effort_slider, select_menu, select_model_panel};
 
@@ -23,13 +23,16 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/free-models", "Auto-detect live free OpenRouter models and switch"),
     ("/capabilities", "Detect yara, fls, icat, and vol in PATH"),
     ("/mesh-test", "Handshake all models in [[orchestrator.models]]"),
-    ("/init-case <id> <path>", "Initialize case from archive, file, or folder"),
+    ("/cd <dir>", "Change working directory (supports Windows paths)"),
+    ("/ls [dir]", "List files and folders (read-only)"),
+    ("/init-case [id] <path>", "Initialize case from archive, file, or folder"),
     ("/advance <triage|deep_dive|synthesis>", "Advance active case phase (Manager)"),
     ("/triage <log_surgeon|code_surgeon|os_surgeon>", "Run native triage scan for a surgeon"),
     ("/delta", "Fetch unseen findings and mark delivered"),
     ("/export <json|csv>", "Export sorted UTC timeline"),
     ("/mode <auto|manual>", "Switch execution mode"),
-    ("/model <name>", "Switch active model from config.toml"),
+    ("/model <name>", "Switch active model (single mode)"),
+    ("/orchestrator <on|off>", "Toggle multi-agent Orchestrator mode"),
     ("/clear", "Clear terminal screen and redraw header"),
     ("/exit", "Exit interactive shell"),
 ];
@@ -41,6 +44,7 @@ pub struct ShellSession {
     pub mode: ExecutionMode,
     pub allow_all: bool,
     pub active_model_index: usize,
+    pub orchestrator_enabled: bool,
     pub session_tokens: u64,
 }
 
@@ -59,6 +63,7 @@ impl ShellSession {
             mode,
             allow_all,
             active_model_index: 0,
+            orchestrator_enabled: false,
             session_tokens: 0,
         }
     }
@@ -109,8 +114,13 @@ impl ShellSession {
             None => format!("ctx {} (limit unset)", format_tokens(self.session_tokens)),
         };
 
+        let route_str = if self.orchestrator_enabled {
+            "\x1b[36morch\x1b[0m"
+        } else {
+            "\x1b[90msingle\x1b[0m"
+        };
         format!(
-            "\x1b[33m{mode_str}\x1b[0m · {case_str} ({phase_str}) · budget {budget_str} · \x1b[36m{model_str}\x1b[0m · {ctx_display}"
+            "\x1b[33m{mode_str}\x1b[0m · {route_str} · {case_str} ({phase_str}) · budget {budget_str} · \x1b[36m{model_str}\x1b[0m · {ctx_display}"
         )
     }
 }
@@ -127,7 +137,7 @@ pub fn run_interactive_shell(
 
     let mut history: Vec<String> = Vec::new();
     loop {
-        writeln!(stdout, "\x1b[90m{}\x1b[0m", "─".repeat(72))?;
+        writeln!(stdout, "\x1b[90m{}\x1b[0m", super::raw_input::divider_line())?;
         let Some(line) = read_interactive_line(SLASH_COMMANDS, &history, &mut stdout)? else {
             break;
         };
@@ -146,6 +156,20 @@ pub fn run_interactive_shell(
 
         if trimmed.starts_with('/') {
             if !handle_slash_command(&mut session, trimmed, &mut stdout)? {
+                break;
+            }
+        } else if let Some((prefix, slash_cmd)) = split_inline_slash_command(trimmed) {
+            if !prefix.is_empty() && session.active_case.is_none() {
+                auto_attach_case_from_prompt(&mut session, prefix, &mut stdout)?;
+            }
+            if slash_cmd.starts_with("/init-case") && session.active_case.is_some() {
+                let prompt_only = slash_cmd
+                    .strip_prefix("/init-case")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                handle_prompt(&mut session, prompt_only, &mut stdout)?;
+            } else if !handle_slash_command(&mut session, slash_cmd, &mut stdout)? {
                 break;
             }
         } else {
@@ -296,13 +320,109 @@ fn handle_slash_command<W: Write>(
                     .position(|m| m.name == name)
                 {
                     session.active_model_index = idx;
-                    writeln!(out, "  \x1b[90m└\x1b[0m switched active model to '{name}'")?;
+                    session.orchestrator_enabled = false;
+                    writeln!(out, "  \x1b[90m└\x1b[0m switched to '{name}' (single mode)")?;
                 } else {
                     writeln!(out, "  \x1b[31m└ error:\x1b[0m model '{name}' not found in config.toml")?;
                 }
             }
             None => handle_model_panel(session, out)?,
         },
+        "/orchestrator" => {
+            let enable = match parts.get(1).copied() {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                None => match select_menu(
+                    "Orchestrator Mode",
+                    &["on  (manager + surgeons)", "off (single model)"],
+                    out,
+                )? {
+                    Some(0) => Some(true),
+                    Some(1) => Some(false),
+                    _ => None,
+                },
+                _ => {
+                    writeln!(out, "  \x1b[33musage:\x1b[0m /orchestrator <on|off>")?;
+                    None
+                }
+            };
+            if let Some(on) = enable {
+                if on {
+                    if session.config.orchestrator.manager_model.is_none()
+                        && let Some(first) = session.config.orchestrator.models.first()
+                    {
+                        session.config.orchestrator.manager_model = Some(first.name.clone());
+                        session.config.orchestrator.surgeon_model = session
+                            .config
+                            .orchestrator
+                            .models
+                            .get(1)
+                            .or(Some(first))
+                            .map(|m| m.name.clone());
+                    }
+                    if session.config.orchestrator.manager_model.is_none() {
+                        writeln!(out, "  \x1b[31merror:\x1b[0m no models configured; run /add-model or /free-models first")?;
+                    } else {
+                        session.orchestrator_enabled = true;
+                        log_agent_event(out, "manager", "orchestrator mode -> ON")?;
+                    }
+                } else {
+                    session.orchestrator_enabled = false;
+                    log_agent_event(out, "manager", "orchestrator mode -> OFF (single model)")?;
+                }
+            }
+        }
+        "/cd" => {
+            let target = if parts.len() >= 2 {
+                let raw = parts[1..].join(" ");
+                expand_home_path(&raw)
+            } else {
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+            };
+            match std::env::set_current_dir(&target) {
+                Ok(()) => {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| target.display().to_string());
+                    writeln!(out, "  \x1b[90m└\x1b[0m cwd -> {cwd}")?;
+                }
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err} ({})", target.display())?,
+            }
+        }
+        "/ls" => {
+            let target = if parts.len() >= 2 {
+                let raw = parts[1..].join(" ");
+                expand_home_path(&raw)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+            match std::fs::read_dir(&target) {
+                Ok(entries) => {
+                    let mut items: Vec<(bool, String)> = entries
+                        .flatten()
+                        .map(|e| {
+                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            (is_dir, name)
+                        })
+                        .collect();
+                    items.sort_by(|a, b| (!a.0, a.1.to_lowercase()).cmp(&(!b.0, b.1.to_lowercase())));
+                    writeln!(out, "  \x1b[90m{}\x1b[0m", target.display())?;
+                    if items.is_empty() {
+                        writeln!(out, "    \x1b[90m(empty)\x1b[0m")?;
+                    } else {
+                        for (is_dir, name) in items {
+                            if is_dir {
+                                writeln!(out, "    \x1b[36m[dir] \x1b[0m {name}")?;
+                            } else {
+                                writeln!(out, "    \x1b[90m[file]\x1b[0m {name}")?;
+                            }
+                        }
+                    }
+                }
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err} ({})", target.display())?,
+            }
+        }
         "/init-case" => {
             let (case_id, expanded) = if parts.len() >= 3 {
                 let raw = parts[2..].join(" ");
@@ -485,7 +605,7 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
     if session.active_case.is_none() {
         auto_attach_case_from_prompt(session, prompt, out)?;
     }
-    if session.config.orchestrator.manager_model.is_some() {
+    if session.orchestrator_enabled && session.config.orchestrator.manager_model.is_some() {
         return run_orchestrated_prompt(session, prompt, out);
     }
     let Some(model) = session.active_model().cloned() else {
@@ -497,6 +617,9 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
     };
 
     let mut evidence_context = String::new();
+    let mut pending_tools = Vec::new();
+    let mut extracted_dir: Option<PathBuf> = None;
+    let mut source_display = String::new();
     if let Some(case) = session.active_case.as_mut() {
         if case.current_phase == CasePhase::Init {
             let _ = advance_phase(case, CasePhase::Triage, Role::Manager);
@@ -512,47 +635,141 @@ fn handle_prompt<W: Write>(session: &mut ShellSession, prompt: &str, out: &mut W
                 .map(|f| format!("- [{}] ({:?}) {}: {}", f.finding_id, f.reported_by, f.category, f.summary))
                 .collect();
             evidence_context = format!("\n\nCase findings ({}):\n{}", case.case_id, lines.join("\n"));
-        } else if let Some(entry) = case.evidence_manifest.first() {
+        }
+        if let Some(entry) = case.evidence_manifest.first() {
             let extracted = session.vault.root().join(&case.case_id).join(&entry.extracted_dir);
-            if let Some(preview) = read_first_file_preview(&extracted, 4096) {
-                evidence_context = format!("\n\nEvidence preview ({}):\n{}", entry.source_path.display(), preview);
+            let budget = if evidence_context.is_empty() { 8192 } else { 4096 };
+            let (preview, pending) = super::orchestrator::read_evidence_preview(&extracted, 6, budget);
+            pending_tools = pending;
+            extracted_dir = Some(extracted);
+            source_display = entry.source_path.display().to_string();
+            if let Some(text) = preview {
+                evidence_context.push_str(&format!("\n\nEvidence preview ({source_display}):\n{text}"));
             }
         }
     }
 
-    let system_prompt = match &session.active_case {
+    let role_context = match &session.active_case {
         Some(case) => format!(
-            "You are a Linux VPS DFIR assistant. Active case: {}, phase: {:?}, findings: {}. Keep answers concise and technical.",
+            "Active case: {}, phase: {:?}, findings: {}.",
             case.case_id,
             case.current_phase,
             case.findings.len()
         ),
-        None => "You are a Linux VPS DFIR assistant. No case is loaded yet. Keep answers concise.".to_string(),
+        None => "No case is loaded yet.".to_string(),
     };
+    let system_prompt = super::orchestrator::single_system_prompt(&role_context);
     let full_prompt = if evidence_context.is_empty() {
         prompt.to_string()
     } else {
-        format!("{prompt}{evidence_context}")
+        format!(
+            "{prompt}\n\n{}",
+            super::orchestrator::wrap_untrusted_evidence(&evidence_context)
+        )
     };
 
     let timeout = session.config.sandbox.subprocess_timeout_secs;
-    match chat_with_model(&model, &system_prompt, &full_prompt, timeout) {
-        Ok(res) => {
+    let all_models = session.config.orchestrator.models.clone();
+    match super::orchestrator::run_with_spinner(
+        "think",
+        &format!("analyzing via '{}'...", model.name),
+        out,
+        || chat_with_fallback(&model, &all_models, &system_prompt, &full_prompt, timeout, &mut io::sink()),
+    )? {
+        Ok((used_model, res)) => {
             session.session_tokens = session.session_tokens.saturating_add(res.total_tokens);
+            super::orchestrator::log_step_done(
+                out,
+                "think",
+                true,
+                &format!("done via '{}' (+{} tokens)", used_model.name, res.total_tokens),
+            )?;
             writeln!(out, "\n{}\n", res.reply.trim())?;
             writeln!(
                 out,
-                "  \x1b[90m+{} tokens (in: {}, out: {})\x1b[0m",
-                res.total_tokens, res.prompt_tokens, res.completion_tokens
+                "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
+                res.total_tokens, used_model.name, res.prompt_tokens, res.completion_tokens
             )?;
+
+            if !pending_tools.is_empty() {
+                let mut allow_all = session.allow_all;
+                let installed = super::orchestrator::resolve_pending_tools(&pending_tools, &mut allow_all);
+                session.allow_all = allow_all;
+                if allow_all {
+                    session.mode = ExecutionMode::Auto;
+                }
+                if installed && let Some(dir) = &extracted_dir {
+                    let (new_preview, _) = super::orchestrator::read_evidence_preview(dir, 6, 8192);
+                    if let Some(text) = new_preview {
+                        let retry_prompt = format!(
+                            "{prompt}\n\nUpdated evidence after installing missing tools ({source_display}):\n{}",
+                            super::orchestrator::wrap_untrusted_evidence(&text)
+                        );
+                        match super::orchestrator::run_with_spinner(
+                            "think",
+                            &format!("re-analyzing with extracted text via '{}'...", model.name),
+                            out,
+                            || chat_with_fallback(&model, &all_models, &system_prompt, &retry_prompt, timeout, &mut io::sink()),
+                        )? {
+                            Ok((retry_model, retry_res)) => {
+                                session.session_tokens = session.session_tokens.saturating_add(retry_res.total_tokens);
+                                super::orchestrator::log_step_done(
+                                    out,
+                                    "think",
+                                    true,
+                                    &format!("follow-up done via '{}' (+{} tokens)", retry_model.name, retry_res.total_tokens),
+                                )?;
+                                writeln!(out, "\n{}\n", retry_res.reply.trim())?;
+                                writeln!(
+                                    out,
+                                    "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
+                                    retry_res.total_tokens, retry_model.name, retry_res.prompt_tokens, retry_res.completion_tokens
+                                )?;
+                            }
+                            Err(err) => {
+                                super::orchestrator::log_step_done(
+                                    out,
+                                    "think",
+                                    false,
+                                    &format!("follow-up LLM error: {err}"),
+                                )?;
+                            }
+                        }
+                    } else {
+                        super::orchestrator::log_step_done(
+                            out,
+                            "sys",
+                            false,
+                            "no readable evidence preview found after installing tool",
+                        )?;
+                    }
+                }
+            }
         }
-        Err(err) => writeln!(out, "  \x1b[31mLLM error:\x1b[0m {err}")?,
+        Err(err) => super::orchestrator::log_step_done(out, "think", false, &format!("LLM error: {err}"))?,
     }
     Ok(())
 }
 
 pub(crate) fn log_agent_event<W: Write>(out: &mut W, role: &str, message: &str) -> io::Result<()> {
-    writeln!(out, "  \x1b[35m[{role}]\x1b[0m {message}")
+    let (tag, color) = super::orchestrator::role_tag(role);
+    writeln!(out, "  {color}{tag:<5}\x1b[0m {message}")
+}
+
+fn split_inline_slash_command(input: &str) -> Option<(&str, &str)> {
+    let mut offset = 0usize;
+    for part in input.split_whitespace() {
+        let start = input[offset..].find(part).map(|i| offset + i)?;
+        offset = start + part.len();
+        if part.starts_with('/')
+            && SLASH_COMMANDS
+                .iter()
+                .any(|(cmd, _)| cmd.split_whitespace().next() == Some(part))
+        {
+            return Some((input[..start].trim(), input[start..].trim()));
+        }
+    }
+    None
 }
 
 fn auto_attach_case_from_prompt<W: Write>(
@@ -613,20 +830,16 @@ fn detect_existing_path(prompt: &str) -> Option<PathBuf> {
         }
     }
     for tok in prompt.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        let cleaned = tok
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('))
+            .trim_start_matches('@');
         if cleaned.contains('/') || cleaned.starts_with("~/") || cleaned.contains('\\') {
             candidates.push(cleaned);
         }
     }
     for cand in candidates {
-        let path = if let Some(rest) = cand.strip_prefix("~/") {
-            dirs::home_dir().map(|h| h.join(rest))
-        } else {
-            Some(PathBuf::from(cand))
-        };
-        if let Some(p) = path
-            && p.exists()
-        {
+        let p = crate::core::init_case::normalize_evidence_path(cand);
+        if p.exists() {
             return Some(p);
         }
     }
@@ -652,34 +865,7 @@ fn auto_case_id_for_path(path: &std::path::Path) -> String {
 }
 
 fn expand_home_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        dirs::home_dir()
-            .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw))
-    } else {
-        PathBuf::from(raw)
-    }
-}
-
-fn read_first_file_preview(dir: &std::path::Path, max_bytes: usize) -> Option<String> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file()
-                && let Ok(bytes) = std::fs::read(&path)
-            {
-                let slice = &bytes[..bytes.len().min(max_bytes)];
-                return Some(String::from_utf8_lossy(slice).into_owned());
-            }
-        }
-    }
-    None
+    crate::core::init_case::normalize_evidence_path(raw)
 }
 
 pub(crate) fn confirm_action<W: Write>(
@@ -755,9 +941,11 @@ fn handle_model_panel<W: Write>(session: &mut ShellSession, out: &mut W) -> io::
         if updated.orchestrator_mode {
             session.config.orchestrator.manager_model = Some(names[updated.manager_idx].clone());
             session.config.orchestrator.surgeon_model = Some(names[updated.surgeon_idx].clone());
+            session.orchestrator_enabled = true;
         } else {
             session.config.orchestrator.manager_model = None;
             session.config.orchestrator.surgeon_model = None;
+            session.orchestrator_enabled = false;
         }
         save_config_quietly(&session.config);
         writeln!(
@@ -822,14 +1010,20 @@ fn handle_free_models<W: Write>(session: &mut ShellSession, out: &mut W) -> io::
     };
     let chosen = models[idx].clone();
 
-    if let Some(active) = session.config.orchestrator.models.get_mut(session.active_model_index) {
-        active.model = chosen.clone();
-        if active.endpoint.as_deref().unwrap_or("").is_empty() {
-            active.endpoint = Some("https://openrouter.ai/api/v1".to_string());
-        }
-        let active_name = active.name.clone();
+    let openrouter_idx = session.config.orchestrator.models.iter().position(|m| {
+        m.endpoint
+            .as_deref()
+            .map(|ep| ep.to_ascii_lowercase().contains("openrouter.ai"))
+            .unwrap_or(false)
+    });
+
+    if let Some(or_idx) = openrouter_idx {
+        let entry = &mut session.config.orchestrator.models[or_idx];
+        entry.model = chosen.clone();
+        let entry_name = entry.name.clone();
+        session.active_model_index = or_idx;
         save_config_quietly(&session.config);
-        writeln!(out, "  \x1b[90m└\x1b[0m switched '{active_name}' to \x1b[36m{chosen}\x1b[0m (saved)")?;
+        writeln!(out, "  \x1b[90m└\x1b[0m updated OpenRouter entry '{entry_name}' to \x1b[36m{chosen}\x1b[0m (other providers untouched)")?;
     } else {
         let key_raw = prompt_field_default(out, "OpenRouter API key (or env var)", Some("OPENROUTER_API_KEY"))?;
         let api_key_env = if key_raw.is_empty() { None } else { Some(key_raw) };

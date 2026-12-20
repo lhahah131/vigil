@@ -127,6 +127,35 @@ enum SourceKind {
     Directory,
 }
 
+pub fn normalize_evidence_path(raw: &str) -> PathBuf {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(rest) = cleaned.strip_prefix("~/") {
+        return dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(cleaned));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(wsl) = windows_path_to_wsl(cleaned) {
+        return PathBuf::from(wsl);
+    }
+    PathBuf::from(cleaned)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn windows_path_to_wsl(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = raw[3..].replace('\\', "/");
+        return Some(format!("/mnt/{drive}/{rest}"));
+    }
+    None
+}
+
 pub fn init_case(
     vault: &CaseVault,
     case_id: impl Into<String>,
@@ -141,7 +170,12 @@ pub fn init_case(
         &super::case_state::Role::Manager,
     )?;
 
-    let (source_path, source_kind) = validate_and_classify_source(archive_path.as_ref())?;
+    let normalized_path = archive_path
+        .as_ref()
+        .to_str()
+        .map(normalize_evidence_path)
+        .unwrap_or_else(|| archive_path.as_ref().to_path_buf());
+    let (source_path, source_kind) = validate_and_classify_source(&normalized_path)?;
     let workspace = vault.create_case_workspace(&state.case_id)?;
 
     let result = (|| {
@@ -517,5 +551,18 @@ mod tests {
             .unwrap(),
             b"ssh event\n"
         );
+    }
+
+    #[test]
+    fn converts_windows_paths_to_wsl_mounts() {
+        assert_eq!(
+            windows_path_to_wsl(r"D:\evidence\vps-01.tar.gz"),
+            Some("/mnt/d/evidence/vps-01.tar.gz".to_string())
+        );
+        assert_eq!(
+            windows_path_to_wsl("C:/Users/adisu/Downloads/report.txt"),
+            Some("/mnt/c/Users/adisu/Downloads/report.txt".to_string())
+        );
+        assert_eq!(windows_path_to_wsl("/home/user/ctf/report.txt"), None);
     }
 }
