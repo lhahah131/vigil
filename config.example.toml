@@ -9,7 +9,14 @@ vol = ""
 
 [orchestrator]
 default_mode = "manual"
+# "manual" assigns models to Manager/LOG/CODE/OS; "auto" runs every enabled model as a Surgeon.
+routing_mode = "manual"
 models = []
+# Set these to configured model aliases to select explicit role assignments:
+# manager_model = "cloud-api"
+# log_surgeon_model = "local-ollama"
+# code_surgeon_model = "cloud-api"
+# os_surgeon_model = "local-ollama"
 
 # Example multi-provider models (uncomment and run `vps-forensic-mcp mesh-test`):
 # [[orchestrator.models]]
@@ -17,6 +24,7 @@ models = []
 # provider = "ollama"
 # model = "llama3"
 # endpoint = "http://127.0.0.1:11434"
+# enabled = true
 #
 # [[orchestrator.models]]
 # name = "cloud-api"
@@ -24,6 +32,7 @@ models = []
 # model = "gpt-4o-mini"
 # endpoint = "https://api.openai.com"
 # api_key_env = "OPENAI_API_KEY"
+# enabled = true
 
 [orchestrator.tool_budget]
 max_calls = 15

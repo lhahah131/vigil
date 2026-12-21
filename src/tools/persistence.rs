@@ -44,7 +44,10 @@ pub fn scan_persistence(evidence_root: &Path) -> Result<PersistenceReport, JailE
         ("etc/rc.local", PersistenceKind::RcLocal),
         ("etc/ld.so.preload", PersistenceKind::LdPreload),
         ("etc/passwd", PersistenceKind::PrivilegedAccount),
-        ("root/.ssh/authorized_keys", PersistenceKind::SshAuthorizedKey),
+        (
+            "root/.ssh/authorized_keys",
+            PersistenceKind::SshAuthorizedKey,
+        ),
     ];
 
     for (rel_str, kind) in fixed_targets {
@@ -103,7 +106,9 @@ fn inspect_persistence_file(
         }
 
         let flagged = match kind {
-            PersistenceKind::CronJob | PersistenceKind::RcLocal => Some("Scheduled/startup command"),
+            PersistenceKind::CronJob | PersistenceKind::RcLocal => {
+                Some("Scheduled/startup command")
+            }
             PersistenceKind::LdPreload => Some("LD_PRELOAD library entry"),
             PersistenceKind::SshAuthorizedKey => Some("SSH authorized_keys entry"),
             PersistenceKind::SystemdService => {

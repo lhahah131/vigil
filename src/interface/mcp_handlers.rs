@@ -254,7 +254,12 @@ fn handle_advance_phase(vault: &CaseVault, args: Value) -> Value {
             err.to_string(),
         );
     }
-    ok_val(&state, 0, json!({ "current_phase": state.current_phase }), None)
+    ok_val(
+        &state,
+        0,
+        json!({ "current_phase": state.current_phase }),
+        None,
+    )
 }
 
 fn handle_triage_scan(vault: &CaseVault, args: Value) -> Value {
@@ -266,7 +271,12 @@ fn handle_triage_scan(vault: &CaseVault, args: Value) -> Value {
         Ok(s) => s,
         Err(err) => return err_val(CasePhase::Triage, 0, "CASE_LOAD_ERROR", err.to_string()),
     };
-    match run_triage_for_role(vault, &mut state, parsed.target_role, parsed.subpath.as_deref()) {
+    match run_triage_for_role(
+        vault,
+        &mut state,
+        parsed.target_role,
+        parsed.subpath.as_deref(),
+    ) {
         Ok(ingest) => ok_val(&state, ingest.added_ids.len(), ingest, None),
         Err(err) => agent_err_val(&state, err),
     }
@@ -304,7 +314,12 @@ fn handle_delta_findings(vault: &CaseVault, args: Value) -> Value {
         Ok(s) => s,
         Err(err) => return err_val(CasePhase::Triage, 0, "CASE_LOAD_ERROR", err.to_string()),
     };
-    match fetch_delta_findings(vault, &mut state, parsed.role, parsed.max_items.unwrap_or(25)) {
+    match fetch_delta_findings(
+        vault,
+        &mut state,
+        parsed.role,
+        parsed.max_items.unwrap_or(25),
+    ) {
         Ok(page) => ok_val(&state, page.items.len(), page, None),
         Err(err) => agent_err_val(&state, err),
     }

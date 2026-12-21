@@ -29,6 +29,14 @@ pub enum ModelProvider {
     Ollama,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRoutingMode {
+    Auto,
+    #[default]
+    Manual,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolPaths {
@@ -65,6 +73,8 @@ pub struct ModelConfig {
     pub name: String,
     pub provider: ModelProvider,
     pub model: String,
+    #[serde(default = "model_enabled_by_default")]
+    pub enabled: bool,
     #[serde(default)]
     pub endpoint: Option<String>,
     #[serde(default)]
@@ -94,9 +104,17 @@ pub struct OrchestratorConfig {
     pub models: Vec<ModelConfig>,
     pub tool_budget: ToolBudgetConfig,
     #[serde(default)]
+    pub routing_mode: AgentRoutingMode,
+    #[serde(default)]
     pub manager_model: Option<String>,
     #[serde(default)]
     pub surgeon_model: Option<String>,
+    #[serde(default)]
+    pub log_surgeon_model: Option<String>,
+    #[serde(default)]
+    pub code_surgeon_model: Option<String>,
+    #[serde(default)]
+    pub os_surgeon_model: Option<String>,
 }
 
 impl Default for OrchestratorConfig {
@@ -105,8 +123,12 @@ impl Default for OrchestratorConfig {
             default_mode: ExecutionMode::Manual,
             models: Vec::new(),
             tool_budget: ToolBudgetConfig::default(),
+            routing_mode: AgentRoutingMode::Manual,
             manager_model: None,
             surgeon_model: None,
+            log_surgeon_model: None,
+            code_surgeon_model: None,
+            os_surgeon_model: None,
         }
     }
 }
@@ -324,6 +346,10 @@ where
     Ok(path.filter(|value| !value.is_empty()).map(PathBuf::from))
 }
 
+fn model_enabled_by_default() -> bool {
+    true
+}
+
 fn validate_endpoint(endpoint: &str) -> Result<(), ConfigError> {
     let Some((scheme, remainder)) = endpoint.split_once("://") else {
         return Err(invalid_value(
@@ -436,6 +462,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.orchestrator.models.len(), 2);
+        assert!(config.orchestrator.models.iter().all(|model| model.enabled));
+        assert_eq!(config.orchestrator.routing_mode, AgentRoutingMode::Manual);
 
         assert!(
             AppConfig::from_toml(

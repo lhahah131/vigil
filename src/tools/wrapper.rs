@@ -301,7 +301,10 @@ mod tests {
             Path::new("."),
             SubprocessLimits::default(),
         );
-        assert!(matches!(result, Err(ToolExecError::CapabilityUnavailable(_))));
+        assert!(matches!(
+            result,
+            Err(ToolExecError::CapabilityUnavailable(_))
+        ));
     }
 
     #[test]

@@ -15,7 +15,9 @@ use crate::core::findings::{
 };
 use crate::core::state_machine::{GuardrailError, ToolName, authorize_tool_call};
 use crate::tools::capability::CapabilitiesReport;
-use crate::tools::timeline::{TimelineExportError, TimelineExportResult, TimelineFormat, export_utc_timeline};
+use crate::tools::timeline::{
+    TimelineExportError, TimelineExportResult, TimelineFormat, export_utc_timeline,
+};
 use crate::tools::volatility::{VolatilityPlugin, run_volatility};
 use crate::tools::wrapper::{SubprocessLimits, ToolExecError, run_fls, run_icat, run_yara};
 use crate::tools::{JailError, read_jailed_file_bounded};
@@ -216,19 +218,38 @@ pub fn run_deep_inspect_with_config(
             (out.stdout, out.stdout_truncated)
         }
         "vol_pslist" => {
-            let out = run_volatility(&caps.vol, &rel_path, VolatilityPlugin::PsList, &evidence_root, limits)?;
+            let out = run_volatility(
+                &caps.vol,
+                &rel_path,
+                VolatilityPlugin::PsList,
+                &evidence_root,
+                limits,
+            )?;
             (out.stdout, out.stdout_truncated)
         }
         "vol_netscan" => {
-            let out = run_volatility(&caps.vol, &rel_path, VolatilityPlugin::NetScan, &evidence_root, limits)?;
+            let out = run_volatility(
+                &caps.vol,
+                &rel_path,
+                VolatilityPlugin::NetScan,
+                &evidence_root,
+                limits,
+            )?;
             (out.stdout, out.stdout_truncated)
         }
         "vol_bash" => {
-            let out = run_volatility(&caps.vol, &rel_path, VolatilityPlugin::Bash, &evidence_root, limits)?;
+            let out = run_volatility(
+                &caps.vol,
+                &rel_path,
+                VolatilityPlugin::Bash,
+                &evidence_root,
+                limits,
+            )?;
             (out.stdout, out.stdout_truncated)
         }
         _ => {
-            let (bytes, truncated) = read_jailed_file_bounded(&evidence_root, &rel_path, 32 * 1024)?;
+            let (bytes, truncated) =
+                read_jailed_file_bounded(&evidence_root, &rel_path, 32 * 1024)?;
             (String::from_utf8_lossy(&bytes).into_owned(), truncated)
         }
     };
@@ -277,10 +298,7 @@ fn primary_evidence_root(vault: &CaseVault, state: &CaseState) -> Result<PathBuf
     let entry = state.evidence_manifest.first().ok_or_else(|| {
         AgentError::MissingEvidence("no evidence artifact registered in case manifest".to_string())
     })?;
-    Ok(vault
-        .root()
-        .join(&state.case_id)
-        .join(&entry.extracted_dir))
+    Ok(vault.root().join(&state.case_id).join(&entry.extracted_dir))
 }
 
 #[cfg(test)]

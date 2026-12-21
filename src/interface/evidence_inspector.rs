@@ -1,6 +1,8 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::core::findings::redact_secrets;
+
 use super::decoders::auto_decode_findings;
 use super::orchestrator::log_step_done;
 use super::tui::log_agent_event;
@@ -41,7 +43,12 @@ pub(crate) fn read_evidence_preview(
             .strip_prefix(dir)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| path.display().to_string());
-        let body = describe_evidence_file(&path, &bytes, remaining, &mut pending);
+        let body = redact_secrets(&describe_evidence_file(
+            &path,
+            &bytes,
+            remaining,
+            &mut pending,
+        ));
         let used = body.len().min(remaining);
         if used < body.len() {
             truncated = true;
@@ -87,7 +94,10 @@ pub(crate) fn detect_magic_type(bytes: &[u8]) -> Option<(&'static str, &'static 
     } else if bytes.starts_with(b"%PDF-") {
         Some(("PDF document", &["pdf"]))
     } else if bytes.starts_with(b"PK\x03\x04") {
-        Some(("ZIP archive", &["zip", "docx", "xlsx", "pptx", "jar", "apk"]))
+        Some((
+            "ZIP archive",
+            &["zip", "docx", "xlsx", "pptx", "jar", "apk"],
+        ))
     } else if bytes.starts_with(&[0x1F, 0x8B]) {
         Some(("GZIP archive", &["gz", "tgz"]))
     } else if bytes.starts_with(b"\x7FELF") {
@@ -125,11 +135,24 @@ pub(crate) fn detect_trailing_payload(kind: &str, bytes: &[u8]) -> Option<String
         return None;
     }
 
-    let nested = detect_magic_type(after).map(|(k, _)| k).unwrap_or("raw/text");
+    let nested = detect_magic_type(after)
+        .map(|(k, _)| k)
+        .unwrap_or("raw/text");
     let preview = String::from_utf8_lossy(&after[..after.len().min(512)]);
-    let suspicious = ["<?php", "<script", "#!/", "eval(", "base64_decode", "PK\x03\x04"]
-        .iter()
-        .any(|pat| preview.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()));
+    let suspicious = [
+        "<?php",
+        "<script",
+        "#!/",
+        "eval(",
+        "base64_decode",
+        "PK\x03\x04",
+    ]
+    .iter()
+    .any(|pat| {
+        preview
+            .to_ascii_lowercase()
+            .contains(&pat.to_ascii_lowercase())
+    });
     let tag = if suspicious { " (SUSPICIOUS)" } else { "" };
     Some(format!(
         "[TRAILING PAYLOAD{tag}: {} bytes after {marker_name}; type={nested}]\n{}\n",
@@ -409,7 +432,10 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if matches!(name.as_str(), ".venv" | "venv" | "node_modules" | "__pycache__" | ".git") {
+            if matches!(
+                name.as_str(),
+                ".venv" | "venv" | "node_modules" | "__pycache__" | ".git"
+            ) {
                 continue;
             }
             collect_files_sorted(&path, out);

@@ -124,6 +124,51 @@ fn apply_at_selection(buffer: &str, start: usize, picked: &str) -> String {
     format!("{}@{picked}", &buffer[..start])
 }
 
+fn move_cursor_left(buffer: &str, cursor: &mut usize) {
+    if *cursor > 0 {
+        *cursor = buffer[..*cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+}
+
+fn move_cursor_right(buffer: &str, cursor: &mut usize) {
+    if *cursor < buffer.len() {
+        *cursor += buffer[*cursor..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(0);
+    }
+}
+
+fn delete_before_cursor(buffer: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let start = buffer[..*cursor]
+        .char_indices()
+        .next_back()
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    buffer.replace_range(start..*cursor, "");
+    *cursor = start;
+}
+
+fn delete_at_cursor(buffer: &mut String, cursor: usize) {
+    if cursor < buffer.len() {
+        let end = cursor
+            + buffer[cursor..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+        buffer.replace_range(cursor..end, "");
+    }
+}
+
 pub(crate) fn read_interactive_line(
     commands: &[(&str, &str)],
     history: &[String],
@@ -193,12 +238,14 @@ fn read_line_raw(
 ) -> io::Result<Option<String>> {
     let mut stdin = io::stdin().lock();
     let mut buffer = String::new();
+    let mut cursor: usize = 0;
     let mut selected: usize = 0;
     let mut history_idx: Option<usize> = None;
     let mut draft = String::new();
     let mut prev_cursor_row: usize = 0;
 
-    prev_cursor_row = render_prompt_and_menu(&buffer, selected, commands, prev_cursor_row, out)?;
+    prev_cursor_row =
+        render_prompt_and_menu(&buffer, cursor, selected, commands, prev_cursor_row, out)?;
 
     let mut byte = [0u8; 1];
     loop {
@@ -219,8 +266,16 @@ fn read_line_raw(
                             } else {
                                 format!("{replaced} ")
                             };
+                            cursor = buffer.len();
                             selected = 0;
-                            prev_cursor_row = render_prompt_and_menu(&buffer, selected, commands, prev_cursor_row, out)?;
+                            prev_cursor_row = render_prompt_and_menu(
+                                &buffer,
+                                cursor,
+                                selected,
+                                commands,
+                                prev_cursor_row,
+                                out,
+                            )?;
                             continue;
                         }
                     }
@@ -230,8 +285,16 @@ fn read_line_raw(
                         let base_cmd = cmd.split_whitespace().next().unwrap_or(cmd);
                         if base_cmd == "/init-case" {
                             buffer = format!("{}{base_cmd} ", &buffer[..start]);
+                            cursor = buffer.len();
                             selected = 0;
-                            prev_cursor_row = render_prompt_and_menu(&buffer, selected, commands, prev_cursor_row, out)?;
+                            prev_cursor_row = render_prompt_and_menu(
+                                &buffer,
+                                cursor,
+                                selected,
+                                commands,
+                                prev_cursor_row,
+                                out,
+                            )?;
                             continue;
                         }
                         if slash == "/" || base_cmd != slash {
@@ -252,8 +315,18 @@ fn read_line_raw(
                     return Ok(None);
                 }
             }
+            0x01 => {
+                cursor = 0;
+                selected = 0;
+                history_idx = None;
+            }
+            0x05 => {
+                cursor = buffer.len();
+                selected = 0;
+                history_idx = None;
+            }
             0x7f | 0x08 => {
-                buffer.pop();
+                delete_before_cursor(&mut buffer, &mut cursor);
                 selected = 0;
                 history_idx = None;
             }
@@ -262,6 +335,7 @@ fn read_line_raw(
                     let matches = matching_at_paths(query);
                     if let Some((picked, _)) = matches.get(selected) {
                         buffer = apply_at_selection(&buffer, start, picked);
+                        cursor = buffer.len();
                         selected = 0;
                         history_idx = None;
                     }
@@ -275,6 +349,7 @@ fn read_line_raw(
                             base_cmd.to_string()
                         };
                         buffer = format!("{}{suffix}", &buffer[..start]);
+                        cursor = buffer.len();
                         selected = 0;
                         history_idx = None;
                     }
@@ -291,19 +366,50 @@ fn read_line_raw(
                         } else {
                             0
                         };
-                        if menu_len > 0 && history_idx.is_none() {
-                            match seq[1] {
-                                b'A' => {
-                                    selected = selected.checked_sub(1).unwrap_or(menu_len - 1);
+                        match seq[1] {
+                            b'C' => {
+                                move_cursor_right(&buffer, &mut cursor);
+                                selected = 0;
+                                history_idx = None;
+                            }
+                            b'D' => {
+                                move_cursor_left(&buffer, &mut cursor);
+                                selected = 0;
+                                history_idx = None;
+                            }
+                            b'H' => {
+                                cursor = 0;
+                                selected = 0;
+                                history_idx = None;
+                            }
+                            b'F' => {
+                                cursor = buffer.len();
+                                selected = 0;
+                                history_idx = None;
+                            }
+                            b'1' | b'3' | b'4' => {
+                                let mut suffix = [0u8; 1];
+                                if stdin.read(&mut suffix).unwrap_or(0) == 1 && suffix[0] == b'~' {
+                                    if seq[1] == b'1' {
+                                        cursor = 0;
+                                    } else if seq[1] == b'4' {
+                                        cursor = buffer.len();
+                                    } else {
+                                        delete_at_cursor(&mut buffer, cursor);
+                                        selected = 0;
+                                        history_idx = None;
+                                    }
                                 }
-                                b'B' => {
+                            }
+                            b'A' | b'B' if menu_len > 0 && history_idx.is_none() => {
+                                if seq[1] == b'A' {
+                                    selected = selected.checked_sub(1).unwrap_or(menu_len - 1);
+                                } else {
                                     selected = (selected + 1) % menu_len;
                                 }
-                                _ => {}
                             }
-                        } else if !history.is_empty() {
-                            match seq[1] {
-                                b'A' => {
+                            b'A' | b'B' if !history.is_empty() => {
+                                if seq[1] == b'A' {
                                     let next = match history_idx {
                                         None => {
                                             draft = buffer.clone();
@@ -313,40 +419,42 @@ fn read_line_raw(
                                     };
                                     history_idx = Some(next);
                                     buffer = history[next].clone();
+                                    cursor = buffer.len();
+                                    selected = 0;
+                                } else if let Some(i) = history_idx {
+                                    if i + 1 < history.len() {
+                                        let next = i + 1;
+                                        history_idx = Some(next);
+                                        buffer = history[next].clone();
+                                    } else {
+                                        history_idx = None;
+                                        buffer = draft.clone();
+                                    }
+                                    cursor = buffer.len();
                                     selected = 0;
                                 }
-                                b'B' => {
-                                    if let Some(i) = history_idx {
-                                        if i + 1 < history.len() {
-                                            let next = i + 1;
-                                            history_idx = Some(next);
-                                            buffer = history[next].clone();
-                                        } else {
-                                            history_idx = None;
-                                            buffer = draft.clone();
-                                        }
-                                        selected = 0;
-                                    }
-                                }
-                                _ => {}
                             }
+                            _ => {}
                         }
                     }
                 } else {
                     buffer.clear();
+                    cursor = 0;
                     selected = 0;
                     history_idx = None;
                 }
             }
             ch if (0x20..=0x7e).contains(&ch) => {
-                buffer.push(ch as char);
+                buffer.insert(cursor, ch as char);
+                cursor += 1;
                 selected = 0;
                 history_idx = None;
             }
             _ => {}
         }
 
-        prev_cursor_row = render_prompt_and_menu(&buffer, selected, commands, prev_cursor_row, out)?;
+        prev_cursor_row =
+            render_prompt_and_menu(&buffer, cursor, selected, commands, prev_cursor_row, out)?;
     }
 }
 
@@ -361,6 +469,7 @@ fn rewind_prompt_start(prev_cursor_row: usize, out: &mut impl Write) -> io::Resu
 #[cfg(unix)]
 fn render_prompt_and_menu(
     buffer: &str,
+    cursor: usize,
     selected: usize,
     commands: &[(&str, &str)],
     prev_cursor_row: usize,
@@ -372,8 +481,11 @@ fn render_prompt_and_menu(
     write!(out, "\x1b[1;36m>\x1b[0m {rendered}")?;
 
     let visible_len = 2 + buffer.chars().count();
-    let cursor_row = visible_len / width;
-    let cursor_col = visible_len % width;
+    let end_row = visible_len / width;
+    let cursor_chars = buffer[..cursor].chars().count();
+    let cursor_offset = 2 + cursor_chars;
+    let cursor_row = cursor_offset / width;
+    let cursor_col = cursor_offset % width;
 
     writeln!(out)?;
     let mut rows_below = 1usize;
@@ -411,7 +523,10 @@ fn render_prompt_and_menu(
             if abs_idx == clamped {
                 write!(out, "\x1b[1;36m> {short_item:<44}\x1b[0m {short_desc}")?;
             } else {
-                write!(out, "  \x1b[36m{short_item:<44}\x1b[0m \x1b[90m{short_desc}\x1b[0m")?;
+                write!(
+                    out,
+                    "  \x1b[36m{short_item:<44}\x1b[0m \x1b[90m{short_desc}\x1b[0m"
+                )?;
             }
         }
 
@@ -426,12 +541,13 @@ fn render_prompt_and_menu(
         rows_below += 1;
         write!(
             out,
-            "  \x1b[90m↑/↓ Navigate · enter Select · tab Complete · esc Clear\x1b[0m"
+            "  \x1b[90m←/→ Move · home/end · backspace/delete · ↑/↓ Select · tab Complete · esc Clear\x1b[0m"
         )?;
     }
 
-    if rows_below > 0 {
-        write!(out, "\x1b[{rows_below}A")?;
+    let rows_to_cursor = rows_below + end_row.saturating_sub(cursor_row);
+    if rows_to_cursor > 0 {
+        write!(out, "\x1b[{rows_to_cursor}A")?;
     }
     write!(out, "\r")?;
     if cursor_col > 0 {
@@ -522,7 +638,11 @@ fn format_prompt_buffer(buffer: &str) -> String {
 }
 
 #[cfg(unix)]
-fn clear_menu_and_commit(buffer: &str, prev_cursor_row: usize, out: &mut impl Write) -> io::Result<()> {
+fn clear_menu_and_commit(
+    buffer: &str,
+    prev_cursor_row: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let rendered = format_prompt_buffer(buffer);
     rewind_prompt_start(prev_cursor_row, out)?;
     writeln!(out, "\x1b[1;36m>\x1b[0m {rendered}")?;
@@ -536,7 +656,11 @@ mod tests {
 
     #[test]
     fn filters_slash_commands_by_prefix() {
-        let cmds = [("/help", "Help"), ("/init-case", "Init"), ("/triage", "Triage")];
+        let cmds = [
+            ("/help", "Help"),
+            ("/init-case", "Init"),
+            ("/triage", "Triage"),
+        ];
         let matched = matching_commands(&cmds, "/tr");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].0, "/triage");
@@ -570,5 +694,23 @@ mod tests {
             Some((12, "/mnt/d/ev"))
         );
         assert_eq!(active_at_token("investigasi @/mnt/d/ev "), None);
+    }
+
+    #[test]
+    fn cursor_editing_inserts_and_deletes_at_character_boundaries() {
+        let mut buffer = "aéz".to_string();
+        let mut cursor = "aé".len();
+
+        move_cursor_left(&buffer, &mut cursor);
+        buffer.insert(cursor, 'x');
+        cursor += 1;
+        assert_eq!(buffer, "axéz");
+
+        delete_before_cursor(&mut buffer, &mut cursor);
+        assert_eq!(buffer, "aéz");
+        assert_eq!(cursor, 1);
+
+        delete_at_cursor(&mut buffer, cursor);
+        assert_eq!(buffer, "az");
     }
 }

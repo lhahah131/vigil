@@ -156,7 +156,19 @@ fn redact_bearer_tokens(input: &str) -> String {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
-    let keys = ["password=", "passwd=", "secret=", "api_key=", "token="];
+    let keys = [
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "password",
+        "passwd",
+        "db_pass",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "pass",
+    ];
     let mut current = input.to_string();
 
     for key in keys {
@@ -166,14 +178,63 @@ fn redact_kv_secrets(input: &str) -> String {
 
         while let Some(pos) = lower[idx..].find(key) {
             let abs = idx + pos;
-            let val_start = abs + key.len();
-            out.push_str(&current[idx..abs]);
-            out.push_str(&current[abs..val_start]);
+            let key_end = abs + key.len();
+
+            let prev_is_alnum = current[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if prev_is_alnum {
+                out.push_str(&current[idx..key_end]);
+                idx = key_end;
+                continue;
+            }
+
+            let mut sep = key_end;
+            if let Some(ch) = current[sep..].chars().next()
+                && matches!(ch, '"' | '\'')
+            {
+                sep += ch.len_utf8();
+            }
+            while let Some(ch) = current[sep..].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    sep += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+
+            let Some(delim) = current[sep..].chars().next() else {
+                out.push_str(&current[idx..key_end]);
+                idx = key_end;
+                continue;
+            };
+            if !matches!(delim, '=' | ':') {
+                out.push_str(&current[idx..key_end]);
+                idx = key_end;
+                continue;
+            }
+
+            let mut val_start = sep + delim.len_utf8();
+            while let Some(ch) = current[val_start..].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    val_start += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if let Some(ch) = current[val_start..].chars().next()
+                && matches!(ch, '"' | '\'')
+            {
+                val_start += ch.len_utf8();
+            }
+
+            out.push_str(&current[idx..val_start]);
             out.push_str("<REDACTED>");
 
             let mut end = val_start;
             while let Some(ch) = current[end..].chars().next() {
-                if ch.is_whitespace() || matches!(ch, '&' | ',' | ';' | '"' | '\'') {
+                if ch.is_whitespace() || matches!(ch, '&' | ',' | ';' | '"' | '\'' | '}') {
                     break;
                 }
                 end += ch.len_utf8();
@@ -411,8 +472,24 @@ mod tests {
         assert!(finding.summary.contains("<REDACTED>"));
         assert_eq!(
             finding.ioc.get("header"),
-            Some(&Value::String("Authorization: Bearer <REDACTED>".to_string()))
+            Some(&Value::String(
+                "Authorization: Bearer <REDACTED>".to_string()
+            ))
         );
+    }
+
+    #[test]
+    fn redacts_json_colon_and_db_pass_variants() {
+        let sample = r#"{"password": "myJsonPassword"} db_pass=s3cr3t token: abc123xyz bypass=ok failed password for root"#;
+        let redacted = redact_secrets(sample);
+        assert!(!redacted.contains("myJsonPassword"));
+        assert!(!redacted.contains("s3cr3t"));
+        assert!(!redacted.contains("abc123xyz"));
+        assert!(redacted.contains(r#"{"password": "<REDACTED>"}"#));
+        assert!(redacted.contains("db_pass=<REDACTED>"));
+        assert!(redacted.contains("token: <REDACTED>"));
+        assert!(redacted.contains("bypass=ok"));
+        assert!(redacted.contains("failed password for root"));
     }
 
     #[test]

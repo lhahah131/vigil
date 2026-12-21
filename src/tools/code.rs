@@ -131,7 +131,10 @@ fn detect_suspicious_code_pattern(line: &str) -> Option<&'static str> {
     let lower = line.to_ascii_lowercase();
     let patterns = [
         ("eval(", "dynamic code evaluation (eval)"),
-        ("base64_decode(", "obfuscated payload decoding (base64_decode)"),
+        (
+            "base64_decode(",
+            "obfuscated payload decoding (base64_decode)",
+        ),
         ("shell_exec(", "OS command execution (shell_exec)"),
         ("passthru(", "OS command execution (passthru)"),
         ("proc_open(", "process spawn (proc_open)"),

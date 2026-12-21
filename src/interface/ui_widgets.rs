@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 
-use crate::core::config::EffortLevel;
+use crate::core::config::{AgentRoutingMode, EffortLevel};
 
 #[cfg(unix)]
 use super::raw_input::RawTermGuard;
@@ -9,9 +9,11 @@ use super::raw_input::RawTermGuard;
 pub(crate) struct ModelPanelState {
     pub active_idx: usize,
     pub manager_idx: usize,
-    pub surgeon_idx: usize,
-    pub manager_effort: EffortLevel,
-    pub surgeon_effort: EffortLevel,
+    pub log_surgeon_idx: usize,
+    pub code_surgeon_idx: usize,
+    pub os_surgeon_idx: usize,
+    pub model_efforts: Vec<EffortLevel>,
+    pub routing_mode: AgentRoutingMode,
     pub orchestrator_mode: bool,
 }
 
@@ -131,7 +133,10 @@ fn draw_select_menu(
             writeln!(out, "    \x1b[90m{opt}\x1b[0m")?;
         }
     }
-    writeln!(out, "  \x1b[90m↑/↓ Navigate · enter Select · esc Cancel\x1b[0m")?;
+    writeln!(
+        out,
+        "  \x1b[90m↑/↓ Navigate · enter Select · esc Cancel\x1b[0m"
+    )?;
     out.flush()
 }
 
@@ -155,6 +160,95 @@ pub(crate) fn select_model_panel(
     Ok(Some(initial))
 }
 
+pub(crate) fn select_model_activation(
+    model_names: &[String],
+    initial: &[bool],
+    out: &mut impl Write,
+) -> io::Result<Option<Vec<bool>>> {
+    if model_names.is_empty() || model_names.len() != initial.len() {
+        return Ok(None);
+    }
+
+    #[cfg(unix)]
+    if let Ok(guard) = RawTermGuard::enable() {
+        let res = run_model_activation_raw(model_names, initial.to_vec(), out);
+        drop(guard);
+        return res;
+    }
+
+    Ok(Some(initial.to_vec()))
+}
+
+#[cfg(unix)]
+fn run_model_activation_raw(
+    models: &[String],
+    mut enabled: Vec<bool>,
+    out: &mut impl Write,
+) -> io::Result<Option<Vec<bool>>> {
+    let mut stdin = io::stdin().lock();
+    let mut selected = 0usize;
+    let rows = models.len() + 2;
+    draw_model_activation(models, &enabled, selected, out)?;
+
+    let mut byte = [0u8; 1];
+    loop {
+        if stdin.read(&mut byte)? == 0 {
+            clear_rows(rows, out)?;
+            return Ok(None);
+        }
+        match byte[0] {
+            b'\r' | b'\n' => {
+                clear_rows(rows, out)?;
+                return Ok(Some(enabled));
+            }
+            0x03 => {
+                clear_rows(rows, out)?;
+                return Ok(None);
+            }
+            b' ' => enabled[selected] = !enabled[selected],
+            0x1b => {
+                let mut seq = [0u8; 2];
+                if stdin.read(&mut seq[0..1]).unwrap_or(0) == 1 && seq[0] == b'[' {
+                    if stdin.read(&mut seq[1..2]).unwrap_or(0) == 1 {
+                        match seq[1] {
+                            b'A' => selected = selected.checked_sub(1).unwrap_or(models.len() - 1),
+                            b'B' => selected = (selected + 1) % models.len(),
+                            b'C' | b'D' => enabled[selected] = !enabled[selected],
+                            _ => {}
+                        }
+                    }
+                } else {
+                    clear_rows(rows, out)?;
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+        write!(out, "\x1b[{rows}A\r")?;
+        draw_model_activation(models, &enabled, selected, out)?;
+    }
+}
+
+#[cfg(unix)]
+fn draw_model_activation(
+    models: &[String],
+    enabled: &[bool],
+    selected: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(out, "\r\x1b[J  \x1b[1;37mEnable Models\x1b[0m")?;
+    for (index, name) in models.iter().enumerate() {
+        let marker = if enabled[index] { "ON " } else { "OFF" };
+        let pointer = if index == selected { "▸" } else { " " };
+        writeln!(out, "  {pointer} [{marker}] {name}")?;
+    }
+    writeln!(
+        out,
+        "  \x1b[90m↑/↓ Select · space/←/→ Toggle · enter Save · esc Cancel\x1b[0m"
+    )?;
+    out.flush()
+}
+
 #[cfg(unix)]
 fn run_model_panel_raw(
     models: &[String],
@@ -162,10 +256,10 @@ fn run_model_panel_raw(
     out: &mut impl Write,
 ) -> io::Result<Option<ModelPanelState>> {
     let mut stdin = io::stdin().lock();
-    // Rows: 0 = Manager, 1 = Surgeons, 2 = Single/Orchestrator mode
+    // Rows: Manager, LOG, CODE, OS, routing mode, orchestrator mode.
     let mut focus_row = 0usize;
     let mut focus_effort = false;
-    let panel_rows = 7usize;
+    let panel_rows = 10usize;
 
     draw_model_panel(models, &st, focus_row, focus_effort, out)?;
 
@@ -185,18 +279,24 @@ fn run_model_panel_raw(
                 return Ok(None);
             }
             b'\t' => {
-                focus_effort = !focus_effort;
+                focus_effort = focus_row < 4 && !focus_effort;
             }
             0x1b => {
                 let mut seq = [0u8; 2];
                 if stdin.read(&mut seq[0..1]).unwrap_or(0) == 1 && seq[0] == b'[' {
                     if stdin.read(&mut seq[1..2]).unwrap_or(0) == 1 {
                         match seq[1] {
-                            b'A' => focus_row = focus_row.checked_sub(1).unwrap_or(2),
-                            b'B' => focus_row = (focus_row + 1) % 3,
+                            b'A' => focus_row = focus_row.checked_sub(1).unwrap_or(5),
+                            b'B' => focus_row = (focus_row + 1) % 6,
                             b'C' | b'D' => {
                                 let fwd = seq[1] == b'C';
-                                apply_panel_delta(&mut st, models.len(), focus_row, focus_effort, fwd);
+                                apply_panel_delta(
+                                    &mut st,
+                                    models.len(),
+                                    focus_row,
+                                    focus_effort,
+                                    fwd,
+                                );
                             }
                             _ => {}
                         }
@@ -222,30 +322,33 @@ fn apply_panel_delta(
     fwd: bool,
 ) {
     match row {
-        0 => {
+        0..=3 => {
+            let model_idx = match row {
+                0 => &mut st.manager_idx,
+                1 => &mut st.log_surgeon_idx,
+                2 => &mut st.code_surgeon_idx,
+                _ => &mut st.os_surgeon_idx,
+            };
             if focus_effort {
-                st.manager_effort = cycle_effort(st.manager_effort, fwd);
+                st.model_efforts[*model_idx] = cycle_effort(st.model_efforts[*model_idx], fwd);
             } else {
-                st.manager_idx = if fwd {
-                    (st.manager_idx + 1) % len
+                *model_idx = if fwd {
+                    (*model_idx + 1) % len
                 } else {
-                    st.manager_idx.checked_sub(1).unwrap_or(len - 1)
+                    model_idx.checked_sub(1).unwrap_or(len - 1)
                 };
-                st.active_idx = st.manager_idx;
+                if row == 0 {
+                    st.active_idx = *model_idx;
+                }
             }
         }
-        1 => {
-            if focus_effort {
-                st.surgeon_effort = cycle_effort(st.surgeon_effort, fwd);
-            } else {
-                st.surgeon_idx = if fwd {
-                    (st.surgeon_idx + 1) % len
-                } else {
-                    st.surgeon_idx.checked_sub(1).unwrap_or(len - 1)
-                };
+        4 => {
+            st.routing_mode = match st.routing_mode {
+                AgentRoutingMode::Auto => AgentRoutingMode::Manual,
+                AgentRoutingMode::Manual => AgentRoutingMode::Auto,
             }
         }
-        2 => st.orchestrator_mode = !st.orchestrator_mode,
+        5 => st.orchestrator_mode = !st.orchestrator_mode,
         _ => {}
     }
 }
@@ -258,53 +361,100 @@ fn draw_model_panel(
     focus_effort: bool,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let mgr_name = models.get(st.manager_idx).map(String::as_str).unwrap_or("-");
-    let sur_name = models.get(st.surgeon_idx).map(String::as_str).unwrap_or("-");
-    let (mgr_bar, mgr_lbl) = render_effort_slider(st.manager_effort);
-    let (sur_bar, sur_lbl) = render_effort_slider(st.surgeon_effort);
-    let mode_lbl = if st.orchestrator_mode {
-        "Orchestrator (Manager + Surgeons)"
-    } else {
-        "Single Model"
+    let manager = draw_role_row(
+        models,
+        st,
+        focus_row,
+        focus_effort,
+        0,
+        "Manager",
+        st.manager_idx,
+    );
+    let log = draw_role_row(
+        models,
+        st,
+        focus_row,
+        focus_effort,
+        1,
+        "LOG Surgeon",
+        st.log_surgeon_idx,
+    );
+    let code = draw_role_row(
+        models,
+        st,
+        focus_row,
+        focus_effort,
+        2,
+        "CODE Surgeon",
+        st.code_surgeon_idx,
+    );
+    let os = draw_role_row(
+        models,
+        st,
+        focus_row,
+        focus_effort,
+        3,
+        "OS Surgeon",
+        st.os_surgeon_idx,
+    );
+    let routing = match st.routing_mode {
+        AgentRoutingMode::Auto => "Auto (every ON model analyzes)",
+        AgentRoutingMode::Manual => "Manual (assign per role)",
     };
+    let orchestrator = if st.orchestrator_mode { "ON" } else { "OFF" };
 
-    writeln!(out, "\r\x1b[J  \x1b[1;37mSwitch Model & Orchestrator\x1b[0m")?;
+    writeln!(
+        out,
+        "\r\x1b[J  \x1b[1;37mSwitch Model & Orchestrator\x1b[0m"
+    )?;
     writeln!(out, "  \x1b[90m{}\x1b[0m", "─".repeat(66))?;
-
-    let p0 = if focus_row == 0 { "\x1b[1;36m▸\x1b[0m" } else { " " };
-    let m0 = if focus_row == 0 && !focus_effort {
-        format!("\x1b[1;36m◀ [{mgr_name}] ▶\x1b[0m")
-    } else {
-        format!("  {mgr_name}  ")
-    };
-    let e0 = if focus_row == 0 && focus_effort {
-        format!("\x1b[1;36m{mgr_bar}  {mgr_lbl}\x1b[0m")
-    } else {
-        format!("\x1b[90m{mgr_bar}  {mgr_lbl}\x1b[0m")
-    };
-    writeln!(out, "  {p0} Manager   {m0:<24} Effort  {e0}")?;
-
-    let p1 = if focus_row == 1 { "\x1b[1;36m▸\x1b[0m" } else { " " };
-    let m1 = if focus_row == 1 && !focus_effort {
-        format!("\x1b[1;36m◀ [{sur_name}] ▶\x1b[0m")
-    } else {
-        format!("  {sur_name}  ")
-    };
-    let e1 = if focus_row == 1 && focus_effort {
-        format!("\x1b[1;36m{sur_bar}  {sur_lbl}\x1b[0m")
-    } else {
-        format!("\x1b[90m{sur_bar}  {sur_lbl}\x1b[0m")
-    };
-    writeln!(out, "  {p1} Surgeons  {m1:<24} Effort  {e1}")?;
-
-    let p2 = if focus_row == 2 { "\x1b[1;36m▸\x1b[0m" } else { " " };
-    writeln!(out, "  {p2} Routing   \x1b[36m◀ [{mode_lbl}] ▶\x1b[0m")?;
+    writeln!(out, "  {manager}")?;
+    writeln!(out, "  {log}")?;
+    writeln!(out, "  {code}")?;
+    writeln!(out, "  {os}")?;
+    let routing_pointer = if focus_row == 4 { "▸" } else { " " };
+    writeln!(
+        out,
+        "  {routing_pointer} Routing   \x1b[36m◀ [{routing}] ▶\x1b[0m"
+    )?;
+    let orchestrator_pointer = if focus_row == 5 { "▸" } else { " " };
+    writeln!(
+        out,
+        "  {orchestrator_pointer} Orchestrator  \x1b[36m◀ [{orchestrator}] ▶\x1b[0m"
+    )?;
     writeln!(out, "  \x1b[90m{}\x1b[0m", "─".repeat(66))?;
     writeln!(
         out,
         "  \x1b[90m↑/↓ Row · ←/→ Change · tab Model/Effort · enter Save · esc Cancel\x1b[0m"
     )?;
     out.flush()
+}
+
+#[cfg(unix)]
+fn draw_role_row(
+    models: &[String],
+    state: &ModelPanelState,
+    focus_row: usize,
+    focus_effort: bool,
+    row: usize,
+    label: &str,
+    model_idx: usize,
+) -> String {
+    let name = models.get(model_idx).map(String::as_str).unwrap_or("-");
+    let effort = state
+        .model_efforts
+        .get(model_idx)
+        .copied()
+        .unwrap_or_default();
+    let (bar, label_effort) = render_effort_slider(effort);
+    let pointer = if focus_row == row { "▸" } else { " " };
+    if focus_row == row && !focus_effort {
+        format!(" {pointer} {label:<12} \x1b[1;36m◀ [{name}] ▶\x1b[0m Effort {bar} {label_effort}")
+    } else if focus_row == row {
+        format!(" {pointer} {label:<12} {name:<20} \x1b[1;36mEffort {bar} {label_effort}\x1b[0m")
+    } else {
+        format!(" {pointer} {label:<12} {name:<20} \x1b[90mEffort {bar} {label_effort}\x1b[0m")
+    }
 }
 
 #[cfg(unix)]

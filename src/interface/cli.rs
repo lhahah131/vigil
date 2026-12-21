@@ -152,7 +152,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
 
     match cli.command {
-        None => run_shell(config, MeshTestArgs { case_id: None, case_root: None }),
+        None => run_shell(
+            config,
+            MeshTestArgs {
+                case_id: None,
+                case_root: None,
+            },
+        ),
         Some(Commands::Shell(args)) => run_shell(config, args),
         Some(Commands::InitCase(args)) => run_init_case(config, args),
         Some(Commands::McpServer(args)) => run_mcp_server(config, args),

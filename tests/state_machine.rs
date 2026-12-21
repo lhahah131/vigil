@@ -6,8 +6,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use tar::{Builder, Header};
 use vps_forensic_mcp::agents::manager::{
-    AgentError, fetch_delta_findings, run_deep_inspect, run_triage_for_role,
-    synthesize_and_export,
+    AgentError, fetch_delta_findings, run_deep_inspect, run_triage_for_role, synthesize_and_export,
 };
 use vps_forensic_mcp::core::case_state::{CasePhase, ExecutionMode, Role, RoleStatus};
 use vps_forensic_mcp::core::case_vault::CaseVault;
@@ -33,7 +32,8 @@ fn build_sample_archive(archive_path: &Path) {
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
-    let auth_log = b"Dec 16 08:14:22 vps sshd[1]: Failed password for root from 192.0.2.10 port 22 ssh2\n";
+    let auth_log =
+        b"Dec 16 08:14:22 vps sshd[1]: Failed password for root from 192.0.2.10 port 22 ssh2\n";
     let mut header = Header::new_gnu();
     header.set_size(auth_log.len() as u64);
     header.set_mode(0o644);

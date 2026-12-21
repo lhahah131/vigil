@@ -27,7 +27,11 @@ impl fmt::Display for JailError {
         match self {
             Self::Io(error) => write!(formatter, "workspace jail I/O error: {error}"),
             Self::InvalidRelativePath(path) => {
-                write!(formatter, "expected a safe relative path, got: {}", path.display())
+                write!(
+                    formatter,
+                    "expected a safe relative path, got: {}",
+                    path.display()
+                )
             }
             Self::PathEscape { root, target } => write!(
                 formatter,
@@ -36,9 +40,15 @@ impl fmt::Display for JailError {
                 root.display()
             ),
             Self::SymlinkRejected(path) => {
-                write!(formatter, "symbolic link is not allowed: {}", path.display())
+                write!(
+                    formatter,
+                    "symbolic link is not allowed: {}",
+                    path.display()
+                )
             }
-            Self::NotAFile(path) => write!(formatter, "expected a regular file: {}", path.display()),
+            Self::NotAFile(path) => {
+                write!(formatter, "expected a regular file: {}", path.display())
+            }
             Self::NotADirectory(path) => {
                 write!(formatter, "expected a directory: {}", path.display())
             }

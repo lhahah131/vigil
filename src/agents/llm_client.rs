@@ -249,7 +249,11 @@ pub fn chat_with_model(
     };
 
     let raw = post_json_via_curl(&url, &payload, api_key.as_deref(), timeout_secs)?;
-    parse_chat_response(model.provider, &raw, system_prompt.len() + user_prompt.len())
+    parse_chat_response(
+        model.provider,
+        &raw,
+        system_prompt.len() + user_prompt.len(),
+    )
 }
 
 fn parse_chat_response(
@@ -407,6 +411,7 @@ mod tests {
             name: "cloud".to_string(),
             provider: ModelProvider::Api,
             model: "gpt-4o-mini".to_string(),
+            enabled: true,
             endpoint: Some("https://api.example.com".to_string()),
             api_key_env: Some("VPS_FORENSIC_NONEXISTENT_KEY_XYZ".to_string()),
             context_window: None,

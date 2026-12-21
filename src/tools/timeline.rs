@@ -66,7 +66,11 @@ impl fmt::Display for TimelineExportError {
             Self::Io(error) => write!(formatter, "timeline export I/O error: {error}"),
             Self::Json(error) => write!(formatter, "timeline JSON serialization error: {error}"),
             Self::SymlinkExportsDir(path) => {
-                write!(formatter, "exports directory must not be a symlink: {}", path.display())
+                write!(
+                    formatter,
+                    "exports directory must not be a symlink: {}",
+                    path.display()
+                )
             }
         }
     }

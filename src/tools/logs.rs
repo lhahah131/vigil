@@ -128,7 +128,10 @@ fn classify_log_line(line: &str) -> Option<(LogCategory, &'static str)> {
     let lower = line.to_ascii_lowercase();
 
     if lower.contains("failed password") || lower.contains("authentication failure") {
-        return Some((LogCategory::SshFailedAuth, "SSH/auth authentication failure"));
+        return Some((
+            LogCategory::SshFailedAuth,
+            "SSH/auth authentication failure",
+        ));
     }
     if lower.contains("accepted password") || lower.contains("accepted publickey") {
         return Some((LogCategory::SshAcceptedAuth, "SSH login accepted"));
@@ -222,7 +225,11 @@ mod tests {
     #[test]
     fn rejects_traversal_in_log_target() {
         let root = temp_evidence_dir("logs-jail");
-        let err = scan_logs(&root, Some(Path::new("../outside")), LogScanLimits::default());
+        let err = scan_logs(
+            &root,
+            Some(Path::new("../outside")),
+            LogScanLimits::default(),
+        );
         assert!(matches!(err, Err(JailError::InvalidRelativePath(_))));
         fs::remove_dir_all(root).unwrap();
     }

@@ -44,8 +44,30 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
             && let Some(dec) = decode_base32(tok)
             && is_mostly_printable(&dec)
         {
+            if !is_flag_like(&dec)
+                && let Some((corrected, decoded)) = recover_ocr_base32_flag(tok)
+            {
+                seen.push(tok);
+                out.push_str(&format!(
+                    "- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"
+                ));
+                count += 1;
+                continue;
+            }
             seen.push(tok);
             out.push_str(&format!("- Base32: {tok} -> {dec}\n"));
+            count += 1;
+            continue;
+        }
+
+        if tok.len() >= 16
+            && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'=')
+            && let Some((corrected, decoded)) = recover_ocr_base32_flag(tok)
+        {
+            seen.push(tok);
+            out.push_str(&format!(
+                "- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"
+            ));
             count += 1;
             continue;
         }
@@ -65,6 +87,80 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
     out
 }
 
+fn recover_ocr_base32_flag(token: &str) -> Option<(String, String)> {
+    if token.len() > 512 {
+        return None;
+    }
+
+    let ambiguous: Vec<(usize, u8)> = token
+        .bytes()
+        .enumerate()
+        .filter_map(|(index, byte)| ocr_base32_alternate(byte).map(|alternate| (index, alternate)))
+        .collect();
+    if ambiguous.is_empty() || ambiguous.len() > 20 {
+        return None;
+    }
+
+    let mut candidate = token.as_bytes().to_vec();
+    for changes in (1..=4).rev() {
+        if let Some(recovered) = find_ocr_base32_flag(&mut candidate, &ambiguous, 0, changes) {
+            return Some(recovered);
+        }
+    }
+    None
+}
+
+fn ocr_base32_alternate(byte: u8) -> Option<u8> {
+    match byte {
+        b'I' => Some(b'J'),
+        b'J' => Some(b'I'),
+        b'S' => Some(b'5'),
+        b'5' => Some(b'S'),
+        b'O' => Some(b'0'),
+        b'0' => Some(b'O'),
+        b'1' | b'L' => Some(b'I'),
+        b'8' => Some(b'B'),
+        b'B' => Some(b'8'),
+        b'Z' => Some(b'2'),
+        b'2' => Some(b'Z'),
+        b'G' => Some(b'6'),
+        b'6' => Some(b'G'),
+        _ => None,
+    }
+}
+
+fn find_ocr_base32_flag(
+    candidate: &mut [u8],
+    ambiguous: &[(usize, u8)],
+    start: usize,
+    changes_left: usize,
+) -> Option<(String, String)> {
+    if changes_left == 0 {
+        let token = std::str::from_utf8(candidate).ok()?;
+        let decoded = decode_base32(token)?;
+        return (is_flag_like(&decoded) && is_mostly_printable(&decoded))
+            .then(|| (token.to_string(), decoded));
+    }
+
+    if ambiguous.len().saturating_sub(start) < changes_left {
+        return None;
+    }
+
+    let last_start = ambiguous.len() - changes_left;
+    for index in start..=last_start {
+        let (position, alternate) = ambiguous[index];
+        let original = candidate[position];
+        candidate[position] = alternate;
+        if let Some(recovered) =
+            find_ocr_base32_flag(candidate, ambiguous, index + 1, changes_left - 1)
+        {
+            return Some(recovered);
+        }
+        candidate[position] = original;
+    }
+    None
+}
+
 fn is_mostly_printable(s: &str) -> bool {
     if s.len() < 4 {
         return false;
@@ -74,6 +170,10 @@ fn is_mostly_printable(s: &str) -> bool {
         .filter(|&c| c.is_ascii_graphic() || c == ' ' || c == '\t' || c == '\n')
         .count();
     printable * 10 >= s.chars().count() * 9
+}
+
+fn is_flag_like(s: &str) -> bool {
+    s.contains('{') && s.contains('}') && s.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn decode_url(s: &str) -> Option<String> {
@@ -167,5 +267,17 @@ mod tests {
         assert!(decoded.contains("REDLIMIT{m4g1c_byt35_d0nt_l13}"));
         assert!(decoded.contains("REDLIMIT{test_b64}"));
         assert!(decoded.contains("REDLIMIT{hex}"));
+    }
+
+    #[test]
+    fn recovers_flag_from_common_ocr_errors_in_base32() {
+        let sample = "KICUITCIIVEVI63NGRTTCY27MJ4XIMZVL5SDA3TULSWDCM35";
+        let decoded = auto_decode_findings(sample);
+
+        assert!(decoded.contains("Base32 OCR candidate (verify)"));
+        assert!(
+            decoded.contains("REDLIMIT{m4g1c_byt35_d0nt_l13}"),
+            "{decoded}"
+        );
     }
 }
