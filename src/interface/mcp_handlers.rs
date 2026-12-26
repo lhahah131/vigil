@@ -87,6 +87,13 @@ struct ExportTimelineArgs {
     format: TimelineFormat,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallToolArgs {
+    #[serde(default)]
+    tool: Option<String>,
+}
+
 pub(crate) fn dispatch_tool_call(config: &AppConfig, vault: &CaseVault, params: Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -100,6 +107,7 @@ pub(crate) fn dispatch_tool_call(config: &AppConfig, vault: &CaseVault, params: 
         "deep_inspect" => handle_deep_inspect(config, vault, args),
         "get_delta_findings" => handle_delta_findings(vault, args),
         "export_utc_timeline" => handle_export_timeline(vault, args),
+        "install_tool" => handle_install_tool(config, args),
         other => err_val(
             CasePhase::Init,
             0,
@@ -114,6 +122,60 @@ pub(crate) fn dispatch_tool_call(config: &AppConfig, vault: &CaseVault, params: 
         "content": [{ "type": "text", "text": text }],
         "isError": is_error
     })
+}
+
+fn handle_install_tool(config: &AppConfig, args: Value) -> Value {
+    let parsed: InstallToolArgs = match serde_json::from_value(args) {
+        Ok(v) => v,
+        Err(err) => return err_val(CasePhase::Init, 0, "INVALID_PARAMS", err.to_string()),
+    };
+    let req = parsed
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(tool_name) = req.filter(|s| !s.eq_ignore_ascii_case("status")) else {
+        let caps = crate::tools::capability::CapabilitiesReport::detect(config);
+        return serde_json::to_value(StandardResponse::ok_stateless(
+            CasePhase::Init,
+            config.orchestrator.tool_budget.max_calls,
+            json!({
+                "mode": "status",
+                "status_summary": caps.format_status_summary(),
+                "status_lines": caps.status_lines(),
+            }),
+        ))
+        .unwrap_or_default();
+    };
+
+    if crate::tools::capability::lookup_catalog_tool(tool_name).is_none() {
+        return err_val(
+            CasePhase::Init,
+            0,
+            "INVALID_PARAMS",
+            format!(
+                "tool '{tool_name}' is not in the flat scripts/install-tools.sh catalog; if stuck, search the web for techniques/alternatives and keep notes in-memory only (do not auto-execute web scripts)"
+            ),
+        );
+    }
+
+    match super::evidence_inspector::install_catalog_tool(tool_name) {
+        Ok(message) => {
+            let caps = crate::tools::capability::CapabilitiesReport::detect(config);
+            serde_json::to_value(StandardResponse::ok_stateless(
+                CasePhase::Init,
+                config.orchestrator.tool_budget.max_calls,
+                json!({
+                    "mode": "install",
+                    "tool": tool_name,
+                    "message": message,
+                    "status_summary": caps.format_status_summary(),
+                }),
+            ))
+            .unwrap_or_default()
+        }
+        Err(err) => err_val(CasePhase::Init, 0, "TOOL_INSTALL_FAILED", err),
+    }
 }
 
 fn handle_handshake(config: &AppConfig, vault: &CaseVault, args: Value) -> Value {
@@ -140,10 +202,15 @@ fn handle_handshake(config: &AppConfig, vault: &CaseVault, args: Value) -> Value
         if let Err(err) = vault.save(&state) {
             return err_val(state.current_phase, 0, "CASE_SAVE_ERROR", err.to_string());
         }
+        let status_summary = caps.format_status_summary();
         return ok_val(
             &state,
             0,
-            json!({ "role": parsed.role, "capabilities": caps }),
+            json!({
+                "role": parsed.role,
+                "status_summary": status_summary,
+                "capabilities": caps
+            }),
             None,
         );
     }
@@ -155,10 +222,15 @@ fn handle_handshake(config: &AppConfig, vault: &CaseVault, args: Value) -> Value
                 .unwrap_or_default();
         }
     };
+    let status_summary = caps.format_status_summary();
     serde_json::to_value(StandardResponse::ok_stateless(
         CasePhase::Init,
         config.orchestrator.tool_budget.max_calls,
-        json!({ "role": parsed.role, "capabilities": caps }),
+        json!({
+            "role": parsed.role,
+            "status_summary": status_summary,
+            "capabilities": caps
+        }),
     ))
     .unwrap_or_default()
 }

@@ -183,6 +183,16 @@ fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["json", "csv"] }
                 }
             }
+        },
+        {
+            "name": "install_tool",
+            "description": "Check flat per-tool status ([OK]/[MISSING]) when 'tool' is omitted or 'status', or install a single allowlisted tool from scripts/install-tools.sh (yara, fls, icat, vol, strings, objdump, r2, binwalk, tesseract, pdftotext). Only call after evidence indicates that specific tool is needed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "Single tool name from scripts/install-tools.sh, or omit/'status' for status-only check." }
+                }
+            }
         }
     ])
 }
@@ -214,6 +224,7 @@ mod tests {
         let tools = parsed["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "run_triage_scan"));
         assert!(tools.iter().any(|t| t["name"] == "export_utc_timeline"));
+        assert!(tools.iter().any(|t| t["name"] == "install_tool"));
     }
 
     #[test]
@@ -230,5 +241,35 @@ mod tests {
         assert_eq!(parsed["result"]["isError"], false);
         let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("capabilities"));
+        assert!(text.contains("status_summary"));
+    }
+
+    #[test]
+    fn install_tool_status_and_allowlist_rejection() {
+        let config = AppConfig::default();
+        let vault = CaseVault::new(std::env::temp_dir().join("vps-forensic-mcp-unused"));
+
+        let status_resp = handle_jsonrpc_line(
+            &config,
+            &vault,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"install_tool","arguments":{}}}"#,
+        )
+        .unwrap();
+        let parsed_status: Value = serde_json::from_str(&status_resp).unwrap();
+        assert_eq!(parsed_status["result"]["isError"], false);
+        let status_text = parsed_status["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(status_text.contains("status_lines"), "{status_text}");
+        assert!(status_text.contains("binwalk"), "{status_text}");
+
+        let bad_resp = handle_jsonrpc_line(
+            &config,
+            &vault,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"install_tool","arguments":{"tool":"unknown_xyz"}}}"#,
+        )
+        .unwrap();
+        let parsed_bad: Value = serde_json::from_str(&bad_resp).unwrap();
+        assert_eq!(parsed_bad["result"]["isError"], true);
+        let bad_text = parsed_bad["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(bad_text.contains("INVALID_PARAMS"), "{bad_text}");
     }
 }

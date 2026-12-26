@@ -283,7 +283,7 @@ fn read_line_raw(
                     let matches = matching_commands(commands, slash);
                     if let Some((cmd, _)) = matches.get(selected) {
                         let base_cmd = cmd.split_whitespace().next().unwrap_or(cmd);
-                        if base_cmd == "/init-case" {
+                        if command_needs_arg_on_enter(cmd, slash) {
                             buffer = format!("{}{base_cmd} ", &buffer[..start]);
                             cursor = buffer.len();
                             selected = 0;
@@ -713,4 +713,39 @@ mod tests {
         delete_at_cursor(&mut buffer, cursor);
         assert_eq!(buffer, "az");
     }
+
+    #[test]
+    fn command_needs_arg_on_enter_waits_for_required_args_and_prompt_tags() {
+        assert!(command_needs_arg_on_enter("/install-tool <tool|pkg|git_url>", "/"));
+        assert!(command_needs_arg_on_enter("/install-tool <tool|pkg|git_url>", "/inst"));
+        assert!(command_needs_arg_on_enter("/init-case [id] <path>", "/init"));
+        assert!(command_needs_arg_on_enter("/web <query|https_url>", "/w"));
+        assert!(command_needs_arg_on_enter("/export <json|csv>", "/e"));
+        assert!(command_needs_arg_on_enter("/log-triage", "/log"));
+
+        assert!(!command_needs_arg_on_enter("/help", "/"));
+        assert!(!command_needs_arg_on_enter("/capabilities", "/cap"));
+        assert!(!command_needs_arg_on_enter("/delta", "/d"));
+        assert!(!command_needs_arg_on_enter("/model <name>", "/mod"));
+        assert!(!command_needs_arg_on_enter("/install-tool <tool|pkg|git_url>", "/install-tool"));
+    }
+}
+
+fn command_needs_arg_on_enter(cmd_label: &str, slash: &str) -> bool {
+    let base_cmd = cmd_label.split_whitespace().next().unwrap_or(cmd_label);
+    if base_cmd == slash {
+        return false;
+    }
+    let is_builtin = super::tui_commands::SLASH_COMMANDS
+        .iter()
+        .any(|(cmd, _)| cmd.split_whitespace().next() == Some(base_cmd));
+    if !is_builtin {
+        // Inline prompt tag (e.g. /log-triage): wait for operator task text.
+        return true;
+    }
+    if base_cmd == "/model" {
+        // Opens interactive model/orchestrator panel when invoked without an argument.
+        return false;
+    }
+    cmd_label.contains('<')
 }

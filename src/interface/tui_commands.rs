@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
 
 use crate::agents::llm_client::verify_model_mesh;
 use crate::agents::manager::{fetch_delta_findings, run_triage_for_role, synthesize_and_export};
@@ -11,8 +10,7 @@ use crate::tools::timeline::TimelineFormat;
 
 use super::prompt_library;
 use super::tui::{
-    ShellSession, confirm_action, expand_home_path, log_agent_event, parse_init_case_arguments,
-    print_header,
+    ShellSession, confirm_action, log_agent_event, parse_init_case_arguments, print_header,
 };
 use super::tui_models;
 use super::ui_widgets::select_menu;
@@ -22,31 +20,17 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "Show MCP server JSON config for clients"),
     ("/config", "Show config path and API/Ollama models"),
     (
-        "/add-model",
-        "Register a new API, OpenRouter free, or Ollama model",
+        "/capabilities",
+        "Show flat [OK]/[MISSING] status for all 10 external tools",
     ),
     (
-        "/free-models",
-        "Auto-detect live free OpenRouter models and switch",
-    ),
-    ("/capabilities", "Detect yara, fls, icat, and vol in PATH"),
-    (
-        "/install-tool <pkg|git_url>",
-        "Install approved package or git repo CLI tool",
+        "/install-tool <tool|pkg|git_url>",
+        "Install one external tool (or pass 'status')",
     ),
     (
         "/web <query|https_url>",
         "Search open web or summarize URL (in-memory)",
     ),
-    (
-        "/mesh-test",
-        "Handshake all models in [[orchestrator.models]]",
-    ),
-    (
-        "/cd <dir>",
-        "Change working directory (supports Windows paths)",
-    ),
-    ("/ls [dir]", "List files and folders (read-only)"),
     (
         "/init-case [id] <path>",
         "Initialize case from archive, file, or folder",
@@ -62,15 +46,13 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/delta", "Fetch unseen findings and mark delivered"),
     ("/export <json|csv>", "Export sorted UTC timeline"),
     ("/mode <auto|manual>", "Switch execution mode"),
-    ("/model <name>", "Switch active model (single mode)"),
-    ("/models", "Enable or disable configured models"),
+    (
+        "/model [add|free|list|test|on|off|<name>]",
+        "Manage models, routing, and orchestrator mode",
+    ),
     (
         "/prompt [list|off]",
         "List prompt tags (use /<name> <task>)",
-    ),
-    (
-        "/orchestrator <on|off>",
-        "Toggle multi-agent Orchestrator mode",
     ),
     ("/clear", "Clear terminal screen and redraw header"),
     ("/exit", "Exit interactive shell"),
@@ -216,30 +198,42 @@ pub(super) fn handle_slash_command<W: Write>(
                 )?;
             }
         }
-        "/add-model" => tui_models::handle_add_model(session, out)?,
-        "/models" => tui_models::handle_model_activation(session, out)?,
-        "/free-models" => tui_models::handle_free_models(session, out)?,
         "/clear" => {
             write!(out, "\x1b[2J\x1b[H")?;
             print_header(session, out)?;
         }
         "/capabilities" => {
             let caps = CapabilitiesReport::detect(&session.config);
-            writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&caps).unwrap_or_default()
-            )?;
+            writeln!(out, "External tool status (flat per-tool):")?;
+            for line in caps.status_lines() {
+                writeln!(out, "{line}")?;
+            }
         }
         "/install-tool" => {
             let Some(target) = parts.get(1).copied() else {
-                writeln!(out, "  \x1b[33musage:\x1b[0m /install-tool <pkg|https://git-url>")?;
+                writeln!(
+                    out,
+                    "  \x1b[33musage:\x1b[0m /install-tool <tool|pkg|https://git-url> (run /capabilities for status)"
+                )?;
                 return Ok(true);
             };
+            if target.eq_ignore_ascii_case("status") || target == "--status" {
+                let caps = CapabilitiesReport::detect(&session.config);
+                writeln!(out, "External tool status (flat per-tool):")?;
+                for line in caps.status_lines() {
+                    writeln!(out, "{line}")?;
+                }
+                return Ok(true);
+            }
             if !confirm_action(session, &format!("install_tool {target}"), "operator", out)? {
                 return Ok(true);
             }
-            match super::evidence_inspector::install_operator_target(target) {
+            let res = if crate::tools::capability::lookup_catalog_tool(target).is_some() {
+                super::evidence_inspector::install_catalog_tool(target)
+            } else {
+                super::evidence_inspector::install_operator_target(target)
+            };
+            match res {
                 Ok(msg) => log_agent_event(out, "sys", &msg)?,
                 Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
             }
@@ -257,17 +251,6 @@ pub(super) fn handle_slash_command<W: Write>(
                 }
                 Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
             }
-        }
-        "/mesh-test" => {
-            let report = verify_model_mesh(&session.config, session.active_case.as_mut());
-            if let Some(case) = &session.active_case {
-                let _ = session.vault.save(case);
-            }
-            writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            )?;
         }
         "/mode" => match parts.get(1).copied() {
             Some("auto") => {
@@ -299,114 +282,57 @@ pub(super) fn handle_slash_command<W: Write>(
                 }
             }
         },
-        "/model" => tui_models::handle_model_command(session, parts.get(1).copied(), out)?,
-        "/orchestrator" => {
-            let enable = match parts.get(1).copied() {
-                Some("on") => Some(true),
-                Some("off") => Some(false),
-                None => match select_menu(
-                    "Orchestrator Mode",
-                    &["on  (manager + surgeons)", "off (single model)"],
+        "/model" => match parts.get(1).copied() {
+            Some("add") => tui_models::handle_add_model(session, out)?,
+            Some("free") => tui_models::handle_free_models(session, out)?,
+            Some("list") => tui_models::handle_model_activation(session, out)?,
+            Some("test") => {
+                let report = verify_model_mesh(&session.config, session.active_case.as_mut());
+                if let Some(case) = &session.active_case {
+                    let _ = session.vault.save(case);
+                }
+                writeln!(
                     out,
-                )? {
-                    Some(0) => Some(true),
-                    Some(1) => Some(false),
-                    _ => None,
-                },
-                _ => {
-                    writeln!(out, "  \x1b[33musage:\x1b[0m /orchestrator <on|off>")?;
-                    None
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                )?;
+            }
+            Some("on") => {
+                if session.config.orchestrator.manager_model.is_none()
+                    && let Some(first) = session
+                        .config
+                        .orchestrator
+                        .models
+                        .iter()
+                        .find(|model| model.enabled)
+                {
+                    session.config.orchestrator.manager_model = Some(first.name.clone());
+                    session.config.orchestrator.surgeon_model = session
+                        .config
+                        .orchestrator
+                        .models
+                        .iter()
+                        .filter(|model| model.enabled)
+                        .nth(1)
+                        .or(Some(first))
+                        .map(|m| m.name.clone());
                 }
-            };
-            if let Some(on) = enable {
-                if on {
-                    if session.config.orchestrator.manager_model.is_none()
-                        && let Some(first) = session
-                            .config
-                            .orchestrator
-                            .models
-                            .iter()
-                            .find(|model| model.enabled)
-                    {
-                        session.config.orchestrator.manager_model = Some(first.name.clone());
-                        session.config.orchestrator.surgeon_model = session
-                            .config
-                            .orchestrator
-                            .models
-                            .iter()
-                            .filter(|model| model.enabled)
-                            .nth(1)
-                            .or(Some(first))
-                            .map(|m| m.name.clone());
-                    }
-                    if session.config.orchestrator.manager_model.is_none() {
-                        writeln!(
-                            out,
-                            "  \x1b[31merror:\x1b[0m no models configured; run /add-model or /free-models first"
-                        )?;
-                    } else {
-                        session.orchestrator_enabled = true;
-                        log_agent_event(out, "manager", "orchestrator mode -> ON")?;
-                    }
+                if session.config.orchestrator.manager_model.is_none() {
+                    writeln!(
+                        out,
+                        "  \x1b[31merror:\x1b[0m no models configured; run /model add or /model free first"
+                    )?;
                 } else {
-                    session.orchestrator_enabled = false;
-                    log_agent_event(out, "manager", "orchestrator mode -> OFF (single model)")?;
+                    session.orchestrator_enabled = true;
+                    log_agent_event(out, "manager", "orchestrator mode -> ON")?;
                 }
             }
-        }
-        "/cd" => {
-            let target = if parts.len() >= 2 {
-                let raw = parts[1..].join(" ");
-                expand_home_path(&raw)
-            } else {
-                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-            };
-            match std::env::set_current_dir(&target) {
-                Ok(()) => {
-                    let cwd = std::env::current_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| target.display().to_string());
-                    writeln!(out, "  \x1b[90m└\x1b[0m cwd -> {cwd}")?;
-                }
-                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err} ({})", target.display())?,
+            Some("off") => {
+                session.orchestrator_enabled = false;
+                log_agent_event(out, "manager", "orchestrator mode -> OFF (single model)")?;
             }
-        }
-        "/ls" => {
-            let target = if parts.len() >= 2 {
-                let raw = parts[1..].join(" ");
-                expand_home_path(&raw)
-            } else {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            };
-            match std::fs::read_dir(&target) {
-                Ok(entries) => {
-                    let mut items: Vec<(bool, String)> = entries
-                        .flatten()
-                        .map(|e| {
-                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            (is_dir, name)
-                        })
-                        .collect();
-                    items.sort_by(|a, b| {
-                        (!a.0, a.1.to_lowercase()).cmp(&(!b.0, b.1.to_lowercase()))
-                    });
-                    writeln!(out, "  \x1b[90m{}\x1b[0m", target.display())?;
-                    if items.is_empty() {
-                        writeln!(out, "    \x1b[90m(empty)\x1b[0m")?;
-                    } else {
-                        for (is_dir, name) in items {
-                            if is_dir {
-                                writeln!(out, "    \x1b[36m[dir] \x1b[0m {name}")?;
-                            } else {
-                                writeln!(out, "    \x1b[90m[file]\x1b[0m {name}")?;
-                            }
-                        }
-                    }
-                }
-                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err} ({})", target.display())?,
-            }
-        }
+            other => tui_models::handle_model_command(session, other, out)?,
+        },
         "/init-case" => {
             let args = input.strip_prefix("/init-case").unwrap_or("").trim();
             let Some((case_id, expanded)) = parse_init_case_arguments(args) else {

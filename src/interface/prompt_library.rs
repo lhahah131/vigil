@@ -125,17 +125,54 @@ pub(crate) fn list_tui_prompts() -> io::Result<Vec<PromptInfo>> {
         .collect())
 }
 
-pub(crate) fn load_tui_prompt(name: &str) -> io::Result<PromptTemplate> {
-    if MCP_ONLY_PROMPTS.contains(&name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("prompt '{name}' is for MCP/plugin workflows; use /prompt to see TUI tags"),
-        ));
-    }
-    load_prompt(name)
+fn normalize_prompt_name(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
 }
 
+fn suggest_prompt_names(target: &str, tui_only: bool) -> String {
+    let Ok(all) = (if tui_only {
+        list_tui_prompts()
+    } else {
+        list_prompts()
+    }) else {
+        return String::new();
+    };
+    let names: Vec<String> = all.into_iter().map(|p| p.name).collect();
+    let similar: Vec<&str> = names
+        .iter()
+        .filter(|n| n.contains(target) || target.contains(n.as_str()))
+        .map(String::as_str)
+        .take(3)
+        .collect();
+    if !similar.is_empty() {
+        format!("did you mean: {}? (available: {})", similar.join(", "), names.join(", "))
+    } else {
+        format!("available: {}", names.join(", "))
+    }
+}
+
+pub(crate) fn load_tui_prompt(name: &str) -> io::Result<PromptTemplate> {
+    let normalized = normalize_prompt_name(name);
+    if MCP_ONLY_PROMPTS.contains(&normalized.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("prompt '{normalized}' is for MCP/plugin workflows; use /prompt to see TUI tags"),
+        ));
+    }
+    load_prompt_inner(&normalized, true)
+}
+
+#[cfg(test)]
 pub(crate) fn load_prompt(name: &str) -> io::Result<PromptTemplate> {
+    let normalized = normalize_prompt_name(name);
+    load_prompt_inner(&normalized, false)
+}
+
+fn load_prompt_inner(name: &str, tui_only: bool) -> io::Result<PromptTemplate> {
+    use std::io::Read;
+
     if !is_valid_prompt_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -160,20 +197,40 @@ pub(crate) fn load_prompt(name: &str) -> io::Result<PromptTemplate> {
         )
     })?;
     let path = directory.join(format!("{name}.md"));
-    let metadata = fs::symlink_metadata(&path)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let hint = suggest_prompt_names(name, tui_only);
+            let msg = if hint.is_empty() {
+                format!("prompt '{name}' not found")
+            } else {
+                format!("prompt '{name}' not found — {hint}")
+            };
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+        }
+        Err(err) => return Err(err),
+    };
     if !metadata.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "custom prompt must be a regular, non-symlink Markdown file",
         ));
     }
-    if metadata.len() > MAX_PROMPT_BYTES {
+    let file = fs::File::open(&path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROMPT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROMPT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("prompt exceeds the {} KiB limit", MAX_PROMPT_BYTES / 1024),
         ));
     }
-    let content = fs::read_to_string(&path)?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "custom prompt must be valid UTF-8",
+        )
+    })?;
     if content.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -240,5 +297,20 @@ mod tests {
         assert!(tui_names.contains(&"malware-triage".to_string()));
         assert!(tui_names.contains(&"persistence-audit".to_string()));
         assert!(!tui_names.contains(&"manager".to_string()));
+    }
+
+    #[test]
+    fn normalizes_prompt_names_and_suggests_matches_when_missing() {
+        let p = load_tui_prompt(" /Log-Triage ").unwrap();
+        assert_eq!(p.name, "log-triage");
+
+        let mcp_err = load_tui_prompt("/Manager").unwrap_err();
+        assert_eq!(mcp_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(mcp_err.to_string().contains("MCP/plugin"), "{mcp_err}");
+
+        let missing_err = load_tui_prompt("triage").unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(missing_err.to_string().contains("did you mean:"), "{missing_err}");
+        assert!(missing_err.to_string().contains("log-triage"), "{missing_err}");
     }
 }

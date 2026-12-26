@@ -1,52 +1,75 @@
+use std::collections::HashSet;
+
+const MAX_DECODED_FINDINGS: usize = 8;
+const MAX_TOKENS_SCANNED: usize = 4096;
+const MAX_OCR_ATTEMPTS: usize = 25_000;
+
+fn decode_priority(dec: &str, from_kv: bool, base_rank: u8) -> u8 {
+    if is_flag_like(dec) {
+        0
+    } else if from_kv || dec.contains('{') || dec.contains('}') {
+        1
+    } else {
+        base_rank
+    }
+}
+
 pub(crate) fn auto_decode_findings(text: &str) -> String {
-    let mut out = String::new();
-    let mut seen = Vec::new();
-    let mut count = 0usize;
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(u8, usize, String)> = Vec::new();
+    let mut flag_hits = 0usize;
+    let mut scanned = 0usize;
 
     for raw in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']')
     }) {
-        if count >= 8 || raw.len() < 6 {
+        if raw.len() < 6 {
             continue;
+        }
+        scanned += 1;
+        if scanned > MAX_TOKENS_SCANNED {
+            break;
         }
         let raw_trimmed = raw.trim();
         let (from_kv, tok) = match raw_trimmed.split_once('=') {
             Some((k, v)) if !k.is_empty() && v.len() >= 6 && !v.contains('=') => (true, v),
             _ => (false, raw_trimmed),
         };
-        if tok.len() < 6 || seen.contains(&tok) {
+        if tok.len() < 6 || !seen.insert(tok) {
             continue;
         }
+
+        let order = candidates.len();
+        let mut matched: Option<(u8, String)> = None;
 
         if tok.contains('%')
             && let Some(dec) = decode_url(tok)
             && dec != tok
             && is_mostly_printable(&dec)
         {
-            seen.push(tok);
-            out.push_str(&format!("- URL: {tok} -> {dec}\n"));
-            count += 1;
-            continue;
+            let rank = decode_priority(&dec, from_kv, 2);
+            matched = Some((rank, format!("- URL: {tok} -> {dec}\n")));
         }
 
-        let min_hex = if from_kv { 6 } else { 12 };
-        if tok.len() >= min_hex
-            && tok.len() % 2 == 0
-            && tok.bytes().all(|b| b.is_ascii_hexdigit())
-            && let Some(dec) = decode_hex(tok)
-            && (if from_kv {
-                !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
-            } else {
-                is_mostly_printable(&dec)
-            })
-        {
-            seen.push(tok);
-            out.push_str(&format!("- Hex: {tok} -> {dec}\n"));
-            count += 1;
-            continue;
+        if matched.is_none() {
+            let min_hex = if from_kv { 6 } else { 12 };
+            if tok.len() >= min_hex
+                && tok.len() % 2 == 0
+                && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Some(dec) = decode_hex(tok)
+                && (if from_kv {
+                    !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                } else {
+                    is_mostly_printable(&dec)
+                })
+            {
+                let rank = decode_priority(&dec, from_kv, 3);
+                matched = Some((rank, format!("- Hex: {tok} -> {dec}\n")));
+            }
         }
 
-        if tok.len() >= 16
+        if matched.is_none()
+            && tok.len() >= 16
             && tok
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b) || b == b'=')
@@ -56,54 +79,100 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
             if !is_flag_like(&dec)
                 && let Some((corrected, decoded)) = recover_ocr_base32_flag(tok)
             {
-                seen.push(tok);
-                out.push_str(&format!(
-                    "- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"
+                matched = Some((
+                    0,
+                    format!("- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"),
                 ));
-                count += 1;
-                continue;
+            } else {
+                let rank = decode_priority(&dec, from_kv, 2);
+                matched = Some((rank, format!("- Base32: {tok} -> {dec}\n")));
             }
-            seen.push(tok);
-            out.push_str(&format!("- Base32: {tok} -> {dec}\n"));
-            count += 1;
-            continue;
         }
 
-        if tok.len() >= 16
+        if matched.is_none()
+            && tok.len() >= 16
             && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'=')
             && let Some((corrected, decoded)) = recover_ocr_base32_flag(tok)
         {
-            seen.push(tok);
-            out.push_str(&format!(
-                "- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"
+            matched = Some((
+                0,
+                format!("- Base32 OCR candidate (verify): {corrected} -> {decoded}\n"),
             ));
-            count += 1;
-            continue;
         }
 
-        let padded_b64 = tok.ends_with('=') && tok.len() >= 8 && tok.len() % 4 == 0;
-        if (tok.len() >= 12 || padded_b64)
-            && tok
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-            && let Some(dec) = decode_base64(tok)
-            && (if padded_b64 && tok.len() < 12 {
-                !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
-            } else {
-                is_mostly_printable(&dec)
-            })
-        {
-            seen.push(tok);
-            out.push_str(&format!("- Base64: {tok} -> {dec}\n"));
-            count += 1;
+        if matched.is_none() {
+            let padded_b64 = tok.ends_with('=') && tok.len() >= 8 && tok.len() % 4 == 0;
+            if (tok.len() >= 12 || padded_b64)
+                && tok.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                })
+                && let Some(dec) = decode_base64(tok)
+                && (if padded_b64 && tok.len() < 12 {
+                    !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                } else {
+                    is_mostly_printable(&dec)
+                })
+            {
+                let base_rank = if padded_b64 { 2 } else { 3 };
+                let rank = decode_priority(&dec, from_kv, base_rank);
+                matched = Some((rank, format!("- Base64: {tok} -> {dec}\n")));
+            }
         }
+
+        if let Some((rank, line)) = matched {
+            if rank == 0 {
+                flag_hits += 1;
+            }
+            candidates.push((rank, order, line));
+            if flag_hits >= MAX_DECODED_FINDINGS {
+                break;
+            }
+        }
+    }
+
+    candidates.sort_by_key(|(priority, order, _)| (*priority, *order));
+    let mut out = String::new();
+    for (_, _, line) in candidates.into_iter().take(MAX_DECODED_FINDINGS) {
+        out.push_str(&line);
     }
     out
 }
 
 fn recover_ocr_base32_flag(token: &str) -> Option<(String, String)> {
-    if token.len() > 512 {
+    let mut budget = MAX_OCR_ATTEMPTS;
+    recover_ocr_base32_flag_with_budget(token, &mut budget)
+}
+
+fn recover_ocr_base32_flag_with_budget(
+    token: &str,
+    budget: &mut usize,
+) -> Option<(String, String)> {
+    if token.len() > 512 || *budget == 0 {
         return None;
+    }
+
+    if token.len() % 8 == 1 && token.len() >= 17 {
+        let bytes = token.as_bytes();
+        for i in 0..bytes.len() {
+            if *budget == 0 {
+                return None;
+            }
+            let is_dup_or_noise = (i + 1 < bytes.len()
+                && (bytes[i] == bytes[i + 1]
+                    || ocr_base32_alternate(bytes[i]) == Some(bytes[i + 1])))
+                || matches!(bytes[i], b'0' | b'1' | b'8' | b'9');
+            if !is_dup_or_noise {
+                continue;
+            }
+            let mut shortened = Vec::with_capacity(bytes.len() - 1);
+            shortened.extend_from_slice(&bytes[..i]);
+            shortened.extend_from_slice(&bytes[i + 1..]);
+            if let Ok(s) = std::str::from_utf8(&shortened)
+                && let Some(recovered) = recover_ocr_base32_flag_with_budget(s, budget)
+            {
+                return Some(recovered);
+            }
+        }
     }
 
     let ambiguous: Vec<(usize, u8)> = token
@@ -117,27 +186,13 @@ fn recover_ocr_base32_flag(token: &str) -> Option<(String, String)> {
 
     let mut candidate = token.as_bytes().to_vec();
     for changes in (1..=4).rev() {
-        if let Some(recovered) = find_ocr_base32_flag(&mut candidate, &ambiguous, 0, changes) {
-            return Some(recovered);
+        if *budget == 0 {
+            return None;
         }
-    }
-    if token.len() % 8 == 1 && token.len() >= 17 {
-        let bytes = token.as_bytes();
-        for i in 0..bytes.len() {
-            let is_dup_or_noise = (i + 1 < bytes.len()
-                && (bytes[i] == bytes[i + 1] || ocr_base32_alternate(bytes[i]) == Some(bytes[i + 1])))
-                || matches!(bytes[i], b'0' | b'1' | b'8' | b'9');
-            if !is_dup_or_noise {
-                continue;
-            }
-            let mut shortened = Vec::with_capacity(bytes.len() - 1);
-            shortened.extend_from_slice(&bytes[..i]);
-            shortened.extend_from_slice(&bytes[i + 1..]);
-            if let Ok(s) = std::str::from_utf8(&shortened)
-                && let Some(recovered) = recover_ocr_base32_flag(s)
-            {
-                return Some(recovered);
-            }
+        if let Some(recovered) =
+            find_ocr_base32_flag(&mut candidate, &ambiguous, 0, changes, budget)
+        {
+            return Some(recovered);
         }
     }
     None
@@ -167,8 +222,13 @@ fn find_ocr_base32_flag(
     ambiguous: &[(usize, u8)],
     start: usize,
     changes_left: usize,
+    budget: &mut usize,
 ) -> Option<(String, String)> {
+    if *budget == 0 {
+        return None;
+    }
     if changes_left == 0 {
+        *budget -= 1;
         let token = std::str::from_utf8(candidate).ok()?;
         let decoded = decode_base32(token)?;
         return (is_flag_like(&decoded) && is_mostly_printable(&decoded))
@@ -181,11 +241,14 @@ fn find_ocr_base32_flag(
 
     let last_start = ambiguous.len() - changes_left;
     for index in start..=last_start {
+        if *budget == 0 {
+            return None;
+        }
         let (position, alternate) = ambiguous[index];
         let original = candidate[position];
         candidate[position] = alternate;
         if let Some(recovered) =
-            find_ocr_base32_flag(candidate, ambiguous, index + 1, changes_left - 1)
+            find_ocr_base32_flag(candidate, ambiguous, index + 1, changes_left - 1, budget)
         {
             return Some(recovered);
         }
@@ -329,5 +392,31 @@ mod tests {
 
         assert!(decoded.contains("Base32 OCR candidate (verify)"), "{decoded}");
         assert!(decoded.contains("REDLIMIT{m4g1c_byt35_d0nt_l13}"), "{decoded}");
+    }
+
+    #[test]
+    fn prioritizes_flag_and_kv_candidates_over_earlier_noise() {
+        let noise = [
+            "414141414141",
+            "424242424242",
+            "434343434343",
+            "444444444444",
+            "454545454545",
+            "464646464646",
+            "474747474747",
+            "484848484848",
+            "494949494949",
+            "4a4a4a4a4a4a",
+            "4b4b4b4b4b4b",
+            "4c4c4c4c4c4c",
+        ]
+        .join(" ");
+        let input = format!("{noise} marker=306b7d UkVETElNSVR7dGVzdF9iNjR9");
+        let decoded = auto_decode_findings(&input);
+        let lines: Vec<&str> = decoded.lines().collect();
+
+        assert!(lines.len() <= MAX_DECODED_FINDINGS, "{decoded}");
+        assert!(decoded.contains("REDLIMIT{test_b64}"), "{decoded}");
+        assert!(decoded.contains("Hex: 306b7d -> 0k}"), "{decoded}");
     }
 }

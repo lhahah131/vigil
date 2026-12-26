@@ -935,7 +935,13 @@ fn collect_case_triage_summary<W: Write>(
             writeln!(out, "  \x1b[33m└ phase advance skipped:\x1b[0m {err}")?;
             return Ok((format_findings_brief(case), Vec::new()));
         }
-        let _ = session.vault.save(case);
+        if let Err(err) = session.vault.save(case) {
+            log_agent_event(
+                out,
+                "manager",
+                &format!("warning: failed to save case state ({err})"),
+            )?;
+        }
         log_agent_event(out, "manager", "advanced phase -> Triage")?;
     }
 
@@ -961,35 +967,43 @@ fn collect_case_triage_summary<W: Write>(
         }
     }
 
+    let tool_status = crate::tools::capability::CapabilitiesReport::detect(&session.config)
+        .format_status_summary();
     let mut context = format_findings_brief(case);
+    if context.is_empty() {
+        context = tool_status;
+    } else {
+        context = format!("{tool_status}\n\n{context}");
+    }
     let mut pending_tools = Vec::new();
-    if let Some(entry) = case.evidence_manifest.first() {
-        let extracted = session
-            .vault
-            .root()
-            .join(&case.case_id)
-            .join(&entry.extracted_dir);
-        let (preview, pending, loaded) =
-            read_evidence_preview_for_prompt(&extracted, prompt, 16, 16_384);
+    if !case.evidence_manifest.is_empty() {
+        let (preview, pending, loaded) = read_case_evidence_preview_for_prompt(
+            session.vault.root(),
+            case,
+            prompt,
+            16,
+            16_384,
+        );
         pending_tools = pending;
         log_evidence_summary(out, case, &loaded)?;
         if let Some(text) = preview {
             if !context.is_empty() {
                 context.push_str("\n\n");
             }
-            context.push_str(&format!(
-                "Evidence files ({}):\n{}",
-                entry.source_path.display(),
-                text
-            ));
+            let sources = case
+                .evidence_manifest
+                .iter()
+                .map(|entry| entry.source_path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            context.push_str(&format!("Evidence files ({sources}):\n{text}"));
         }
     }
     Ok((context, pending_tools))
 }
 
 pub(crate) use super::evidence_inspector::{
-    PendingToolRequest, read_evidence_preview, read_evidence_preview_for_prompt,
-    resolve_pending_tools,
+    PendingToolRequest, read_case_evidence_preview_for_prompt, resolve_pending_tools,
 };
 
 pub(crate) fn log_evidence_summary<W: Write>(
@@ -1022,15 +1036,93 @@ pub(crate) fn log_evidence_summary<W: Write>(
     )
 }
 
+fn finding_signal_rank(category: &str, summary: &str) -> u8 {
+    let cat = category.to_ascii_lowercase();
+    let sum = summary.to_ascii_lowercase();
+    let combined = format!("{cat} {sum}");
+    const HIGH_SIGNAL: &[&str] = &[
+        "accepted",
+        "sudo",
+        "chmod",
+        "webshell",
+        "shell",
+        "eval",
+        "base64",
+        "base32",
+        "ld.so.preload",
+        "authorized_keys",
+        "uid=0",
+        "uid 0",
+        "backdoor",
+        "cron",
+        "systemd",
+        "c2",
+        "malware",
+        "suspicious",
+        "encoded",
+        "payload",
+    ];
+    if HIGH_SIGNAL.iter().any(|kw| combined.contains(kw)) {
+        0
+    } else if combined.contains("failed password") || combined.contains("invalid user") {
+        2
+    } else {
+        1
+    }
+}
+
+fn finding_group_key(category: &str, summary: &str) -> String {
+    let cat = category.trim().to_ascii_lowercase();
+    let lower = summary.trim().to_ascii_lowercase();
+    if let Some(pos) = lower.find("from ")
+        && (lower.contains("failed password") || lower.contains("invalid user"))
+    {
+        let ip = lower[pos + 5..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        return format!("{cat}|ssh_fail|{ip}");
+    }
+    format!("{cat}|{lower}")
+}
+
 pub(crate) fn format_findings_brief(case: &CaseState) -> String {
     let mut selected = Vec::new();
     for role in [Role::CodeSurgeon, Role::OsSurgeon, Role::LogSurgeon, Role::Manager] {
         let cap = if role == Role::LogSurgeon { 10 } else { 8 };
-        for f in case.findings.iter().filter(|f| f.reported_by == role).take(cap) {
-            selected.push(format!(
-                "- [{}] ({:?}) {}: {}",
-                f.finding_id, f.reported_by, f.category, f.summary
-            ));
+        let mut groups: std::collections::HashMap<String, (u8, usize, String, String, String, usize)> =
+            std::collections::HashMap::new();
+        for (idx, f) in case
+            .findings
+            .iter()
+            .filter(|f| f.reported_by == role)
+            .enumerate()
+        {
+            let key = finding_group_key(&f.category, &f.summary);
+            let rank = finding_signal_rank(&f.category, &f.summary);
+            groups
+                .entry(key)
+                .and_modify(|entry| entry.5 += 1)
+                .or_insert_with(|| {
+                    (
+                        rank,
+                        idx,
+                        f.finding_id.clone(),
+                        f.category.clone(),
+                        f.summary.clone(),
+                        1,
+                    )
+                });
+        }
+        let mut ordered: Vec<_> = groups.into_values().collect();
+        ordered.sort_by_key(|(rank, idx, _, _, _, _)| (*rank, *idx));
+        for (_, _, id, category, summary, count) in ordered.into_iter().take(cap) {
+            let suffix = if count > 1 {
+                format!(" (x{count})")
+            } else {
+                String::new()
+            };
+            selected.push(format!("- [{id}] ({role:?}) {category}: {summary}{suffix}"));
         }
     }
     selected.join("\n")
@@ -1140,6 +1232,57 @@ mod tests {
             panic,
             Err("request worker panicked; application continued".to_string())
         );
+    }
+
+    #[test]
+    fn format_findings_brief_deduplicates_noise_and_prioritizes_high_signal() {
+        use crate::core::case_state::{ExecutionMode, Finding};
+        use chrono::Utc;
+        use std::collections::BTreeMap;
+
+        let mut case = CaseState::new("CASE-DEDUP", ExecutionMode::Manual, 15).unwrap();
+        for i in 0..15 {
+            case.findings.push(Finding {
+                finding_id: format!("FND-{:03}", i + 1),
+                reported_by: Role::LogSurgeon,
+                timestamp_utc: Utc::now(),
+                category: "ssh_auth".to_string(),
+                fingerprint: format!("fp-fail-{i}"),
+                summary: format!(
+                    "Failed password for invalid user root from 203.0.113.10 port {} ssh2",
+                    4400 + i
+                ),
+                ioc: BTreeMap::new(),
+                seen_by_manager: false,
+            });
+        }
+        case.findings.push(Finding {
+            finding_id: "FND-016".to_string(),
+            reported_by: Role::LogSurgeon,
+            timestamp_utc: Utc::now(),
+            category: "ssh_auth".to_string(),
+            fingerprint: "fp-acc".to_string(),
+            summary: "Accepted password for www-deploy from 198.51.100.77 port 58211 ssh2"
+                .to_string(),
+            ioc: BTreeMap::new(),
+            seen_by_manager: false,
+        });
+        case.findings.push(Finding {
+            finding_id: "FND-017".to_string(),
+            reported_by: Role::LogSurgeon,
+            timestamp_utc: Utc::now(),
+            category: "sudo_exec".to_string(),
+            fingerprint: "fp-sudo".to_string(),
+            summary: "sudo chmod +x /tmp/.kworker".to_string(),
+            ioc: BTreeMap::new(),
+            seen_by_manager: false,
+        });
+
+        let brief = format_findings_brief(&case);
+        assert!(brief.contains("FND-016"), "{brief}");
+        assert!(brief.contains("FND-017"), "{brief}");
+        assert!(brief.contains("(x15)"), "{brief}");
+        assert!(brief.find("FND-016").unwrap() < brief.find("(x15)").unwrap(), "{brief}");
     }
 
     #[test]

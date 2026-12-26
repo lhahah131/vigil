@@ -127,14 +127,33 @@ pub fn run_triage_for_role(
     subpath: Option<&Path>,
 ) -> Result<IngestFindingsReport, AgentError> {
     authorize_tool_call(state, &ToolName::RunTriageScan, &target_role)?;
-    let evidence_root = primary_evidence_root(vault, state)?;
-
-    let candidates = match target_role {
-        Role::LogSurgeon => log_surgeon::run_triage(&evidence_root, subpath)?,
-        Role::CodeSurgeon => code_surgeon::run_triage(&evidence_root, subpath)?,
-        Role::OsSurgeon => os_surgeon::run_triage(&evidence_root)?,
-        Role::Manager => Vec::new(),
+    let roots = all_evidence_roots(vault, state)?;
+    let scan_roots: Vec<&Path> = match subpath {
+        Some(rel) => {
+            let matching: Vec<&Path> = roots
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|root| root.join(rel).exists())
+                .collect();
+            if matching.is_empty() {
+                vec![roots[0].as_path()]
+            } else {
+                matching
+            }
+        }
+        None => roots.iter().map(PathBuf::as_path).collect(),
     };
+
+    let mut candidates = Vec::new();
+    for evidence_root in scan_roots {
+        let mut batch = match target_role {
+            Role::LogSurgeon => log_surgeon::run_triage(evidence_root, subpath)?,
+            Role::CodeSurgeon => code_surgeon::run_triage(evidence_root, subpath)?,
+            Role::OsSurgeon => os_surgeon::run_triage(evidence_root)?,
+            Role::Manager => Vec::new(),
+        };
+        candidates.append(&mut batch);
+    }
 
     let ingest = ingest_findings(state, candidates)?;
     set_role_status(state, target_role, RoleStatus::Completed);
@@ -319,6 +338,22 @@ fn primary_evidence_root(vault: &CaseVault, state: &CaseState) -> Result<PathBuf
         AgentError::MissingEvidence("no evidence artifact registered in case manifest".to_string())
     })?;
     Ok(vault.root().join(&state.case_id).join(&entry.extracted_dir))
+}
+
+fn all_evidence_roots(vault: &CaseVault, state: &CaseState) -> Result<Vec<PathBuf>, AgentError> {
+    if state.evidence_manifest.is_empty() {
+        return Err(AgentError::MissingEvidence(
+            "no evidence artifact registered in case manifest".to_string(),
+        ));
+    }
+    let mut roots = Vec::new();
+    for entry in &state.evidence_manifest {
+        let root = vault.root().join(&state.case_id).join(&entry.extracted_dir);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    Ok(roots)
 }
 
 #[cfg(test)]

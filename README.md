@@ -5,11 +5,11 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
 ## Features
 - **Safe Evidence Handling:** SHA-256 Chain of Custody, read-only source archives, anti Zip-Slip/symlink extraction (including `./`-prefixed tar entries), and workspace jail.
 - **Native Rust Scanners:** Logs (`var/log/*`), suspicious code/webshells (`var/www`, `tmp`, `dev/shm`, `opt`), OS persistence (`cron`, `systemd`, `authorized_keys`, `ld.so.preload`, UID `0`), and atomic UTC timeline export (`json` / `csv`).
-- **External Tool Adapters (`deep_inspect`):** Optional wrappers for **YARA** (`rules/linux_webshell.yar`), **The Sleuth Kit** (`fls`, `icat`), **Volatility 3** (`vol`), and binary analysis tools (`strings`, `objdump`, `r2`/`r2ghidra` with `--` before target paths and 80-line bounded previews). Missing tools are explicitly reported as `unavailable`.
+- **External Tool Adapters (`deep_inspect` & TUI):** Optional wrappers for the flat 10-tool catalog (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`). Missing tools are explicitly reported as `[MISSING]` / `unavailable` and never treated as clean results.
 - **State Machine & Guardrails:** Enforces sequential phases (`init` → `triage` → `deep_dive` → `synthesis`), role separation (`manager`, `log_surgeon`, `code_surgeon`, `os_surgeon`), tool budgets, secret redaction (`<REDACTED>`), and delta tracking (`seen_by_manager`).
 - **Two Modes:**
-  - **MCP Server (`vigil mcp-server`):** Stdio JSON-RPC 2.0 server for Antigravity, Claude Desktop, Claude Code, Cursor, or VS Code.
-  - **Terminal Shell (`vigil`):** Interactive slash-command shell (`/`), single-model or parallel role routing via `config.toml`, local auto-decoders (Base64/Base32/Hex), on-demand binary inspection (`file`, `binwalk`, `objdump`/`r2`), and `/install-tool <pkg|git_url>`.
+  - **MCP Server (`vigil mcp-server`):** Stdio JSON-RPC 2.0 server for Antigravity, Claude Desktop, Claude Code, Cursor, or VS Code. Includes `install_tool` (status check when omitted/`"status"`, or single allowlisted tool install).
+  - **Terminal Shell (`vigil`):** Interactive slash-command shell (`/` with `@` path autocomplete), single-model or parallel role routing via `config.toml`, local auto-decoders (Base64/Base32/Hex), evidence-first selective binary inspection (`file` by default; `binwalk`/`objdump`/`r2` on request), `/capabilities`, `/install-tool <tool|pkg|git_url>`, and in-memory `/web`.
 
 ## Quick Start
 
@@ -19,17 +19,22 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
 ```bash
 cargo install --path .
 ```
-Or use Docker (includes `yara`, `sleuthkit`, and `volatility3`):
+Or use Docker (includes `yara`, `sleuthkit`, `volatility3`, `tesseract-ocr`, and `poppler-utils`):
 ```bash
 docker build -t vigil-forensics .
 ```
 
 ### 2. Optional External Forensic Tools (Linux / WSL)
 ```bash
+# Status-only flat check ([OK] / [MISSING]) — does NOT install anything:
 bash scripts/install-tools.sh
 vigil capabilities
+
+# Install only the specific tool(s) needed by your evidence:
+bash scripts/install-tools.sh yara
+bash scripts/install-tools.sh strings r2
 ```
-`scripts/install-tools.sh` installs `yara`, `sleuthkit`, `binutils` (`strings`, `objdump`), `radare2` (falls back to `sys/install.sh` when `apt` has no candidate, e.g., Debian 13) + optional `r2ghidra`, and `volatility3`.
+Supported flat tool names: `yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2` (falls back to `sys/install.sh` when `apt` has no candidate + optional `r2ghidra`), `binwalk`, `tesseract`, and `pdftotext`.
 
 ### 3. Connect via MCP
 Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client configuration, or follow [integrations/README.md](./integrations/README.md).
@@ -45,12 +50,12 @@ Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client 
 Copy [config.example.toml](./config.example.toml) to `~/.config/vps-forensic-mcp/config.toml` (Linux/WSL) or `%APPDATA%\vps-forensic-mcp\config.toml` (Windows). Store only environment-variable names (`api_key_env`), never raw API keys.
 
 ## Operational Notes & Limitations
-- **Cross-OS Compatibility:** All external tools (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract-ocr`, `poppler-utils`) are **optional**. Missing tools are reported explicitly as `unavailable` / `TOOL UNAVAILABLE` via `vigil capabilities` and never treated as clean results.
+- **Cross-OS Compatibility:** All 10 external tools (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`) are **optional**. Missing tools are reported explicitly as `[MISSING]` / `unavailable` via `vigil capabilities`, `/capabilities`, or `install_tool` and never treated as clean results.
   - **Linux / WSL (Recommended):** Full native & external tool support; Windows paths (`D:\...`) auto-convert to `/mnt/d/...` on WSL.
   - **Docker:** Ships with `yara`, `sleuthkit`, `volatility3`, `tesseract-ocr`, and `poppler-utils` pre-installed.
   - **macOS / Windows Native:** Core Rust triage, SHA-256, magic bytes, and UTC timeline work natively; optional CLI tools must be in `PATH`.
 - **MCP Mode Recommendation:** Use **single-model sequential** ([prompts/mcp/single_model.md](./prompts/mcp/single_model.md)) as the default for MCP clients. Reserve **multi-subagent parallel** for clients that run separate isolated subagents.
-- **Prompt Injection Defense & Scope Transparency:** Evidence previews are wrapped inside `<untrusted_evidence>...</untrusted_evidence>` and treated strictly as inert data. Preview outputs are bounded (marked `[TRUNCATED]` when exceeded) — use targeted `deep_inspect` for large archives and always report missing artifacts (e.g., no RAM dump or full disk image) as blind spots.
+- **Prompt Injection Defense & Scope Transparency:** Evidence previews are wrapped inside `<untrusted_evidence>...</untrusted_evidence>` and treated strictly as inert data. Preview outputs are bounded and ranked by weighted prompt relevance (marked `[TRUNCATED]` when exceeded). Use `@` in TUI for path picking (`/cd` and `/ls` were removed). Web fallback notes stay strictly in-memory in the current chat context window.
 
 ## Running Tests
 ```bash

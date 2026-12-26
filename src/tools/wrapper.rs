@@ -51,6 +51,9 @@ pub enum ToolExecError {
         binary: String,
         timeout_secs: u64,
     },
+    Cancelled {
+        binary: String,
+    },
     NonZeroExit {
         binary: String,
         exit_code: Option<i32>,
@@ -74,6 +77,9 @@ impl fmt::Display for ToolExecError {
                 formatter,
                 "external tool '{binary}' timed out after {timeout_secs}s"
             ),
+            Self::Cancelled { binary } => {
+                write!(formatter, "external tool '{binary}' cancelled by operator")
+            }
             Self::NonZeroExit {
                 binary,
                 exit_code,
@@ -130,6 +136,21 @@ pub fn run_command_bounded(
     working_dir: Option<&Path>,
     limits: SubprocessLimits,
 ) -> Result<SubprocessOutput, ToolExecError> {
+    run_command_bounded_cancellable(binary, args, working_dir, limits, || false)
+}
+
+/// Runs an external binary directly (never via shell) with an explicit timeout, cancellation
+/// predicate, and bounded stdout/stderr capture.
+pub fn run_command_bounded_cancellable<F>(
+    binary: &Path,
+    args: &[OsString],
+    working_dir: Option<&Path>,
+    limits: SubprocessLimits,
+    mut is_cancelled: F,
+) -> Result<SubprocessOutput, ToolExecError>
+where
+    F: FnMut() -> bool,
+{
     let mut cmd = Command::new(binary);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -150,6 +171,15 @@ pub fn run_command_bounded(
 
     let deadline = Instant::now() + limits.timeout;
     let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(ToolExecError::Cancelled {
+                binary: binary.display().to_string(),
+            });
+        }
         match child.try_wait()? {
             Some(status) => break status,
             None => {
@@ -191,7 +221,7 @@ pub fn run_command_bounded(
     })
 }
 
-fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, bool) {
+pub(crate) fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
     };
@@ -346,5 +376,35 @@ mod tests {
         };
         let err = run_binary_tool(&cap, &["-n", "6"], Path::new("-weird.bin"), Path::new("."), SubprocessLimits::default());
         assert!(matches!(err, Err(ToolExecError::CapabilityUnavailable(_))));
+    }
+
+    #[test]
+    fn read_pipe_bounded_truncates_and_marks_flag() {
+        let data = io::Cursor::new(vec![b'x'; 20_000]);
+        let (buf, truncated) = read_pipe_bounded(Some(data), 128);
+        assert_eq!(buf.len(), 128);
+        assert!(truncated);
+
+        let small = io::Cursor::new(b"hello".to_vec());
+        let (buf2, truncated2) = read_pipe_bounded(Some(small), 128);
+        assert_eq!(buf2, b"hello");
+        assert!(!truncated2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_cancellable_returns_cancelled_when_predicate_true() {
+        let err = run_command_bounded_cancellable(
+            Path::new("sleep"),
+            &[OsString::from("5")],
+            None,
+            SubprocessLimits {
+                timeout: Duration::from_secs(10),
+                max_output_bytes: 1024,
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolExecError::Cancelled { .. }), "{err:?}");
     }
 }

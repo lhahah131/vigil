@@ -1,12 +1,11 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
 
 use crate::agents::manager::run_triage_for_role;
 use crate::core::case_state::{CasePhase, ExecutionMode, Role};
 use crate::core::state_machine::advance_phase;
 
 use super::orchestrator::{chat_with_fallback, run_orchestrated_prompt};
-use super::tui::{ShellSession, auto_attach_case_from_prompt};
+use super::tui::{ShellSession, auto_attach_case_from_prompt, log_agent_event};
 
 pub(super) fn handle_prompt<W: Write>(
     session: &mut ShellSession,
@@ -29,30 +28,63 @@ pub(super) fn handle_prompt<W: Write>(
 
     let mut evidence_context = String::new();
     let mut pending_tools = Vec::new();
-    let mut extracted_dir: Option<PathBuf> = None;
     let mut source_display = String::new();
     if let Some(case) = session.active_case.as_mut() {
         if case.current_phase == CasePhase::Init {
-            let _ = advance_phase(case, CasePhase::Triage, Role::Manager);
-            for role in [Role::LogSurgeon, Role::CodeSurgeon, Role::OsSurgeon] {
-                let _ = run_triage_for_role(&session.vault, case, role, None);
+            match advance_phase(case, CasePhase::Triage, Role::Manager) {
+                Ok(()) => {
+                    if let Err(err) = session.vault.save(case) {
+                        let _ = log_agent_event(
+                            out,
+                            "manager",
+                            &format!("warning: failed to save case state ({err})"),
+                        );
+                    }
+                    let _ = log_agent_event(out, "manager", "advanced phase -> Triage");
+                    for (role, label) in [
+                        (Role::LogSurgeon, "log_surgeon"),
+                        (Role::CodeSurgeon, "code_surgeon"),
+                        (Role::OsSurgeon, "os_surgeon"),
+                    ] {
+                        match run_triage_for_role(&session.vault, case, role, None) {
+                            Ok(res) => {
+                                let _ = log_agent_event(
+                                    out,
+                                    label,
+                                    &format!("{} new findings", res.added_ids.len()),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = log_agent_event(out, label, &format!("skipped ({err})"));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    writeln!(out, "  \x1b[33m└ phase advance skipped:\x1b[0m {err}")?;
+                }
             }
         }
         if !case.findings.is_empty() {
             let brief = super::orchestrator::format_findings_brief(case);
             evidence_context = format!("\n\nCase findings ({}):\n{brief}", case.case_id);
         }
-        if let Some(entry) = case.evidence_manifest.first() {
-            let extracted = session
-                .vault
-                .root()
-                .join(&case.case_id)
-                .join(&entry.extracted_dir);
+        if !case.evidence_manifest.is_empty() {
             let (preview, pending, loaded) =
-                super::orchestrator::read_evidence_preview_for_prompt(&extracted, prompt, 16, 16_384);
+                super::orchestrator::read_case_evidence_preview_for_prompt(
+                    session.vault.root(),
+                    case,
+                    prompt,
+                    16,
+                    16_384,
+                );
             pending_tools = pending;
-            extracted_dir = Some(extracted);
-            source_display = entry.source_path.display().to_string();
+            source_display = case
+                .evidence_manifest
+                .iter()
+                .map(|entry| entry.source_path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             let _ = super::orchestrator::log_evidence_summary(out, case, &loaded);
             if let Some(text) = preview {
                 evidence_context
@@ -61,14 +93,16 @@ pub(super) fn handle_prompt<W: Write>(
         }
     }
 
+    let tool_status = crate::tools::capability::CapabilitiesReport::detect(&session.config)
+        .format_status_summary();
     let role_context = match &session.active_case {
         Some(case) => format!(
-            "Active case: {}, phase: {:?}, findings: {}.",
+            "Active case: {}, phase: {:?}, findings: {}. {tool_status}",
             case.case_id,
             case.current_phase,
             case.findings.len()
         ),
-        None => "No case is loaded yet.".to_string(),
+        None => format!("No case is loaded yet. {tool_status}"),
     };
     let system_prompt = super::orchestrator::single_system_prompt(
         &role_context,
@@ -164,9 +198,15 @@ pub(super) fn handle_prompt<W: Write>(
                 if allow_all {
                     session.mode = ExecutionMode::Auto;
                 }
-                if installed && let Some(dir) = &extracted_dir {
-                    let (new_preview, _) =
-                        super::orchestrator::read_evidence_preview(dir, 16, 12288);
+                if installed && let Some(case) = session.active_case.as_ref() {
+                    let (new_preview, _, _) =
+                        super::orchestrator::read_case_evidence_preview_for_prompt(
+                            session.vault.root(),
+                            case,
+                            prompt,
+                            16,
+                            16_384,
+                        );
                     if let Some(text) = new_preview {
                         let retry_prompt = format!(
                             "{prompt}\n\nUpdated evidence after installing missing tools ({source_display}):\n{}",

@@ -1,10 +1,19 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use tempfile::NamedTempFile;
+
+use crate::tools::capability::CapabilitiesReport;
+use crate::tools::wrapper::{SubprocessLimits, read_pipe_bounded, run_command_bounded};
+
+const MAX_LLM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LLM_ERROR_BYTES: usize = 64 * 1024;
+const MAX_MODELS_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -316,78 +325,130 @@ fn parse_chat_response(
     })
 }
 
+fn validate_curl_cfg_value(field: &str, value: &str) -> Result<(), LlmClientError> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(LlmClientError::RequestFailed(format!(
+            "invalid control character in {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn build_curl_config(url: &str, bearer_token: Option<&str>) -> Result<String, LlmClientError> {
+    validate_curl_cfg_value("endpoint URL", url)?;
+    let mut cfg = format!(
+        "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n",
+        escape_curl_cfg(url)
+    );
+    if let Some(token) = bearer_token {
+        validate_curl_cfg_value("API key", token)?;
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_curl_cfg(token)
+        ));
+    }
+    Ok(cfg)
+}
+
+const CURL_WALL_TIMEOUT_GRACE_SECS: u64 = 2;
+
 fn post_json_via_curl(
     url: &str,
     payload: &str,
     bearer_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<String, LlmClientError> {
+    let wall_timeout = Duration::from_secs(timeout_secs.max(1).saturating_add(CURL_WALL_TIMEOUT_GRACE_SECS));
+    post_json_via_curl_with_deadline(url, payload, bearer_token, timeout_secs, wall_timeout)
+}
+
+fn post_json_via_curl_with_deadline(
+    url: &str,
+    payload: &str,
+    bearer_token: Option<&str>,
+    curl_max_time_secs: u64,
+    wall_timeout: Duration,
+) -> Result<String, LlmClientError> {
+    let cfg = build_curl_config(url, bearer_token)?;
+    let mut cfg_file =
+        NamedTempFile::new().map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
+    cfg_file
+        .write_all(cfg.as_bytes())
+        .and_then(|_| cfg_file.flush())
+        .map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
+    let cfg_path = cfg_file.path().to_path_buf();
+
     let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--fail-with-body",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-K",
-            "-",
-        ])
+        .args(["-sS", "--fail-with-body", "--max-time"])
+        .arg(curl_max_time_secs.to_string())
+        .arg("-K")
+        .arg(&cfg_path)
+        .args(["--data-binary", "@-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| LlmClientError::HttpClientUnavailable(err.to_string()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut cfg = format!(
-            "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n",
-            escape_curl_cfg(url)
-        );
-        if let Some(token) = bearer_token {
-            cfg.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                escape_curl_cfg(token)
-            ));
+    let body_bytes = payload.as_bytes().to_vec();
+    let stdin_pipe = child.stdin.take();
+    let stdin_handle = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(&body_bytes);
         }
-        cfg.push_str(&format!("data = \"{}\"\n", escape_curl_cfg(payload)));
-        stdin
-            .write_all(cfg.as_bytes())
-            .map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
-    }
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
     });
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle =
+        std::thread::spawn(move || read_pipe_bounded(stdout_pipe, MAX_LLM_RESPONSE_BYTES));
+    let err_handle =
+        std::thread::spawn(move || read_pipe_bounded(stderr_pipe, MAX_LLM_ERROR_BYTES));
+
+    let deadline = std::time::Instant::now() + wall_timeout;
     let status = loop {
         if is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdin_handle.join();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            drop(cfg_file);
             return Err(LlmClientError::RequestFailed(
                 "cancelled by operator".to_string(),
             ));
         }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdin_handle.join();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            drop(cfg_file);
+            return Err(LlmClientError::RequestFailed(format!(
+                "LLM request timed out after {:.1}s",
+                wall_timeout.as_secs_f64()
+            )));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-            Err(err) => return Err(LlmClientError::RequestFailed(err.to_string())),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdin_handle.join();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                drop(cfg_file);
+                return Err(LlmClientError::RequestFailed(err.to_string()));
+            }
         }
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let _ = stdin_handle.join();
+    let (stdout_bytes, stdout_truncated) = out_handle.join().unwrap_or_default();
+    let (stderr_bytes, _stderr_truncated) = err_handle.join().unwrap_or_default();
+    drop(cfg_file);
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -396,6 +457,11 @@ fn post_json_via_curl(
             "{} {}",
             stderr.trim(),
             stdout.trim()
+        )));
+    }
+    if stdout_truncated {
+        return Err(LlmClientError::RequestFailed(format!(
+            "LLM response exceeded {MAX_LLM_RESPONSE_BYTES} byte limit"
         )));
     }
 
@@ -407,23 +473,35 @@ fn escape_curl_cfg(value: &str) -> String {
 }
 
 pub fn fetch_openrouter_free_models(timeout_secs: u64) -> Result<Vec<String>, LlmClientError> {
-    let output = Command::new("curl")
-        .args([
-            "-sS",
-            "--fail-with-body",
-            "--max-time",
-            &timeout_secs.min(20).to_string(),
-            "https://openrouter.ai/api/v1/models",
-        ])
-        .output()
-        .map_err(|err| LlmClientError::HttpClientUnavailable(err.to_string()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LlmClientError::RequestFailed(stderr.trim().to_string()));
+    let curl_cap = CapabilitiesReport::detect_optional("curl");
+    let curl_bin = curl_cap
+        .executable_path()
+        .ok_or_else(|| LlmClientError::HttpClientUnavailable("curl was not found in PATH".into()))?;
+    let timeout = timeout_secs.min(20);
+    let args = vec![
+        std::ffi::OsString::from("-sS"),
+        std::ffi::OsString::from("--fail-with-body"),
+        std::ffi::OsString::from("--max-time"),
+        std::ffi::OsString::from(timeout.to_string()),
+        std::ffi::OsString::from("https://openrouter.ai/api/v1/models"),
+    ];
+    let output = run_command_bounded(
+        curl_bin,
+        &args,
+        None,
+        SubprocessLimits {
+            timeout: Duration::from_secs(timeout),
+            max_output_bytes: MAX_MODELS_LIST_BYTES,
+        },
+    )
+    .map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
+    if output.stdout_truncated {
+        return Err(LlmClientError::RequestFailed(format!(
+            "models JSON exceeded {MAX_MODELS_LIST_BYTES} byte limit"
+        )));
     }
 
-    let parsed: Value = serde_json::from_slice(&output.stdout)
+    let parsed: Value = serde_json::from_slice(output.stdout.as_bytes())
         .map_err(|err| LlmClientError::RequestFailed(format!("invalid models JSON: {err}")))?;
 
     let mut models: Vec<String> = parsed["data"]
@@ -466,5 +544,120 @@ mod tests {
         };
         let err = ping_model(&model, 5).unwrap_err();
         assert!(matches!(err, LlmClientError::MissingApiKeyEnv(_)));
+    }
+
+    #[test]
+    fn build_curl_config_rejects_control_chars_and_omits_data() {
+        assert!(build_curl_config("https://example.com\r\noutput = /tmp/x", None).is_err());
+        assert!(build_curl_config("https://example.com\n", None).is_err());
+        assert!(build_curl_config("https://example.com\0", None).is_err());
+        assert!(build_curl_config("https://example.com", Some("tok\r\nheader = X: 1")).is_err());
+
+        let cfg = build_curl_config("https://example.com/v1/chat/completions", Some("sk-\"test\"\\1"))
+            .unwrap();
+        assert!(cfg.contains("url = \"https://example.com/v1/chat/completions\""));
+        assert!(cfg.contains("request = \"POST\""));
+        assert!(cfg.contains("Authorization: Bearer sk-\\\"test\\\"\\\\1"));
+        assert!(!cfg.contains("data ="));
+    }
+
+    #[test]
+    fn post_json_via_curl_enforces_rust_wall_clock_timeout() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        if CapabilitiesReport::detect_optional("curl").executable_path().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let start = Instant::now();
+        // curl's own --max-time is 30s so only the Rust wall-clock deadline (400ms) can trigger here.
+        let err = post_json_via_curl_with_deadline(
+            &url,
+            r#"{"ping":true}"#,
+            Some("test-token"),
+            30,
+            Duration::from_millis(400),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        let _ = server.join();
+        assert!(
+            matches!(err, LlmClientError::RequestFailed(ref m) if m.contains("timed out")),
+            "expected timeout error, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast Rust-side timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn post_json_via_curl_sends_headers_and_body_via_stdin_and_reads_json() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        if CapabilitiesReport::detect_optional("curl").executable_path().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some((hdr, body)) = s.split_once("\r\n\r\n") {
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).into_owned();
+            let resp_body = r#"{"choices":[{"message":{"content":"PONG"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let payload = r#"{"model":"local","messages":[{"role":"user","content":"ping"}]}"#;
+        let body = post_json_via_curl(&url, payload, Some("tok_secret_123"), 5).unwrap();
+        let req = server.join().unwrap();
+
+        assert!(req.starts_with("POST /v1/chat/completions "), "{req}");
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer tok_secret_123"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("content-type: application/json"), "{req}");
+        assert!(req.contains(payload), "{req}");
+        assert_eq!(body, r#"{"choices":[{"message":{"content":"PONG"}}]}"#);
     }
 }

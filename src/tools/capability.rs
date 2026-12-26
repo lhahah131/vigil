@@ -42,6 +42,85 @@ impl BinaryCapability {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolCatalogEntry {
+    pub bin: &'static str,
+    pub install_pkg: &'static str,
+    pub aliases: &'static [&'static str],
+    pub purpose: &'static str,
+}
+
+/// Single flat source of truth matching `scripts/install-tools.sh`.
+pub const TOOL_CATALOG: &[ToolCatalogEntry] = &[
+    ToolCatalogEntry {
+        bin: "yara",
+        install_pkg: "yara",
+        aliases: &["yara"],
+        purpose: "malware/webshell signature scanning",
+    },
+    ToolCatalogEntry {
+        bin: "fls",
+        install_pkg: "sleuthkit",
+        aliases: &["fls", "sleuthkit"],
+        purpose: "disk image file/inode listing",
+    },
+    ToolCatalogEntry {
+        bin: "icat",
+        install_pkg: "sleuthkit",
+        aliases: &["icat", "sleuthkit"],
+        purpose: "disk image inode extraction",
+    },
+    ToolCatalogEntry {
+        bin: "vol",
+        install_pkg: "volatility3",
+        aliases: &["vol", "volatility3"],
+        purpose: "RAM dump forensics",
+    },
+    ToolCatalogEntry {
+        bin: "strings",
+        install_pkg: "binutils",
+        aliases: &["strings", "binutils"],
+        purpose: "printable string/IoC extraction from binaries",
+    },
+    ToolCatalogEntry {
+        bin: "objdump",
+        install_pkg: "binutils",
+        aliases: &["objdump", "binutils"],
+        purpose: "light binary disassembly",
+    },
+    ToolCatalogEntry {
+        bin: "r2",
+        install_pkg: "radare2",
+        aliases: &["r2", "radare2", "r2ghidra"],
+        purpose: "deep binary reverse engineering / decompilation",
+    },
+    ToolCatalogEntry {
+        bin: "binwalk",
+        install_pkg: "binwalk",
+        aliases: &["binwalk"],
+        purpose: "embedded file/firmware carving",
+    },
+    ToolCatalogEntry {
+        bin: "tesseract",
+        install_pkg: "tesseract-ocr",
+        aliases: &["tesseract", "tesseract-ocr"],
+        purpose: "image OCR text extraction",
+    },
+    ToolCatalogEntry {
+        bin: "pdftotext",
+        install_pkg: "poppler-utils",
+        aliases: &["pdftotext", "poppler-utils"],
+        purpose: "PDF text extraction",
+    },
+];
+
+pub fn lookup_catalog_tool(name: &str) -> Option<&'static ToolCatalogEntry> {
+    let lower = name.trim().to_ascii_lowercase();
+    TOOL_CATALOG
+        .iter()
+        .find(|entry| entry.bin == lower || entry.aliases.contains(&lower.as_str()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
     pub yara: BinaryCapability,
@@ -51,6 +130,9 @@ pub struct CapabilitiesReport {
     pub strings: BinaryCapability,
     pub objdump: BinaryCapability,
     pub r2: BinaryCapability,
+    pub binwalk: BinaryCapability,
+    pub tesseract: BinaryCapability,
+    pub pdftotext: BinaryCapability,
 }
 
 impl CapabilitiesReport {
@@ -67,11 +149,70 @@ impl CapabilitiesReport {
             strings: detect_binary(None, "strings"),
             objdump: detect_binary(None, "objdump"),
             r2: detect_binary(None, "r2"),
+            binwalk: detect_binary(None, "binwalk"),
+            tesseract: detect_binary(None, "tesseract"),
+            pdftotext: detect_binary(None, "pdftotext"),
         }
     }
 
     pub fn detect_optional(name: &str) -> BinaryCapability {
         detect_binary(None, name)
+    }
+
+    pub fn capability_for(&self, bin: &str) -> Option<&BinaryCapability> {
+        match bin {
+            "yara" => Some(&self.yara),
+            "fls" => Some(&self.fls),
+            "icat" => Some(&self.icat),
+            "vol" => Some(&self.vol),
+            "strings" => Some(&self.strings),
+            "objdump" => Some(&self.objdump),
+            "r2" => Some(&self.r2),
+            "binwalk" => Some(&self.binwalk),
+            "tesseract" => Some(&self.tesseract),
+            "pdftotext" => Some(&self.pdftotext),
+            _ => None,
+        }
+    }
+
+    /// Flat per-tool `[OK]` / `[MISSING]` lines (no grouping/profiles).
+    pub fn status_lines(&self) -> Vec<String> {
+        TOOL_CATALOG
+            .iter()
+            .map(|entry| {
+                let cap = self.capability_for(entry.bin);
+                match cap {
+                    Some(BinaryCapability::Available { path, .. }) => {
+                        format!("  [OK] {} -> {}", entry.bin, path.display())
+                    }
+                    Some(BinaryCapability::Misconfigured { reason, .. }) => {
+                        format!("  [MISSING] {} ({reason})", entry.bin)
+                    }
+                    _ => format!("  [MISSING] {}", entry.bin),
+                }
+            })
+            .collect()
+    }
+
+    /// Single-line compact summary suitable for LLM context windows.
+    pub fn format_status_summary(&self) -> String {
+        let mut ok = Vec::new();
+        let mut missing = Vec::new();
+        for entry in TOOL_CATALOG {
+            if self
+                .capability_for(entry.bin)
+                .is_some_and(BinaryCapability::is_available)
+            {
+                ok.push(entry.bin);
+            } else {
+                missing.push(entry.bin);
+            }
+        }
+        format!(
+            "Tools: [OK] {} | [MISSING] {}",
+            if ok.is_empty() { "none".to_string() } else { ok.join(", ") },
+            if missing.is_empty() { "none".to_string() } else { missing.join(", ") }
+        )
     }
 }
 

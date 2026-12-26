@@ -601,7 +601,7 @@ mod tests {
         tui_commands::print_slash_menu(&mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("/init-case"));
-        assert!(text.contains("/mesh-test"));
+        assert!(text.contains("/model"));
         assert!(text.contains("/export"));
         assert!(text.contains("/prompt"));
     }

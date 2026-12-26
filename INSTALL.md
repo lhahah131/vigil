@@ -17,10 +17,15 @@ cargo install --path .
 
 ### Optional External Forensic Tools
 ```bash
+# Check flat per-tool status only ([OK] / [MISSING]):
 bash scripts/install-tools.sh
 vigil capabilities
+
+# Install only the specific tool(s) needed:
+bash scripts/install-tools.sh yara
+bash scripts/install-tools.sh strings r2
 ```
-Installs `yara`, `sleuthkit` (`fls`/`icat`), `binutils` (`strings`/`objdump`), `radare2` (falls back to `sys/install.sh` when `apt` has no candidate, e.g., Debian 13) + optional `r2pm -ci r2ghidra`, and `volatility3` (`vol`).
+Supported flat tools: `yara`, `fls`, `icat` (`sleuthkit`), `vol` (`volatility3`), `strings`, `objdump` (`binutils`), `r2` (`radare2`, falls back to `sys/install.sh` when `apt` has no candidate + optional `r2pm -ci r2ghidra`), `binwalk`, `tesseract` (`tesseract-ocr`), and `pdftotext` (`poppler-utils`).
 
 ### Config
 ```bash

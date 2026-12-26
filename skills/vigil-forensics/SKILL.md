@@ -9,8 +9,14 @@ Use the `vigil` MCP server (`vigil mcp-server`, package `vps-forensic-mcp`) for 
 
 ## Prerequisites & Setup
 - **MCP Registration:** Ensure `vigil` (or `vigil-wsl` / `vigil-native` from `mcp.example.json`) is configured in your MCP client config and running `vigil mcp-server`.
-- **Capability Check:** Run `vigil capabilities` (CLI) or `session_handshake` (`role: "manager"`) to see which external tools (`yara`, `fls`, `icat`, `vol`) are available vs `unavailable`.
+- **Flat Tool Status Check:** Run `bash scripts/install-tools.sh` (status-only with no arguments), `vigil capabilities`, `session_handshake` (`role: "manager"`), or `install_tool` (with `tool` omitted or `"status"`) to view flat per-tool status (`[OK]` / `[MISSING]` for `yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext` — no rigid grouping/profiles).
 - **Archive Paths:** Pass host-native paths (on WSL, use `/mnt/<drive>/...`, e.g., `/mnt/d/cases/vps.tar.gz`).
+
+## Evidence-First Tool Selection & Fallback Policy
+1. **Find evidence first:** Inspect files, logs, magic bytes, and triage findings using built-in bounded reads before invoking heavy external tools.
+2. **Form a hypothesis, then pick ONE matching tool:** Only select an external tool after concrete evidence warrants it (e.g. log-only cases need no external tools; `.php`/webshell -> `yara`; disk image -> `fls`/`icat`; RAM dump -> `vol`; ELF/PE IoCs -> `strings`, light disassembly -> `objdump`, deep RE/decompile -> `r2`; embedded blob -> `binwalk`; image OCR -> `tesseract`; PDF text -> `pdftotext`).
+3. **Install selectively from the flat script catalog:** If the needed tool is `[MISSING]`, call MCP `install_tool` with that exact tool name (or run `bash scripts/install-tools.sh <tool>`). Never install all tools blindly upfront.
+4. **Web fallback only when stuck (in-memory only):** If the tool is absent from the catalog, installation fails, or you need extra evidence-hunting techniques, search the web and keep findings strictly inside the current chat context window (do NOT save them to disk/case vault and do NOT auto-execute downloaded scripts).
 
 ## On-Demand Loading (Save Context Window)
 **Do NOT read all reference files upfront.** Load each file only when its phase begins:
@@ -31,6 +37,7 @@ Keep the same `case_id` across the entire session. `session_handshake` only need
 | Tool | Allowed Phase / Role | Exact Parameters |
 |---|---|---|
 | `session_handshake` | `init` (any role; `manager` once) | `role`, optional `case_id` |
+| `install_tool` | Any phase (any role) | optional `tool` (omit/`"status"` for flat status check; or single name from `scripts/install-tools.sh`) |
 | `mesh_ping` | `init` (any role) | `from_role`, `to_role`, optional `case_id` |
 | `init_case` | `init` (`manager`) | `case_id`, `archive_path`, optional `mode` (`"auto"` \| `"manual"`) |
 | `advance_phase` | `init`/`triage`/`deep_dive` (`manager`) | `case_id`, `role: "manager"`, `next_phase` (`"triage"` \| `"deep_dive"` \| `"synthesis"`) |
@@ -49,10 +56,11 @@ If `target_path` is omitted, `vigil` falls back to `anchor.ioc.path` from `ref_f
 | `"fls_list"` | `os_surgeon` | Requires `fls` (The Sleuth Kit) |
 | `"icat_extract"` | `os_surgeon` | Requires `icat` + anchor finding with `ioc.inode` |
 | `"vol_pslist"` \| `"vol_netscan"` \| `"vol_bash"` | `os_surgeon` | Requires `vol` (Volatility 3) + memory dump `target_path` |
+| `"strings"` \| `"objdump"` \| `"r2ghidra"` | `code_surgeon` / `os_surgeon` | Requires `strings` / `objdump` (`binutils`) / `r2` (`radare2`) |
 
-## Investigation Workflow (Pattern -> Verification -> Dissection -> Synthesis)
+## Investigation Workflow (Evidence -> Hypothesis -> Selective Tool -> Synthesis)
 1. **`init` (Pre-check & Evidence Lock):**
-   - Call `session_handshake` (`role: "manager"`). Record any `unavailable` external tools explicitly—never treat missing tools as clean results.
+   - Call `session_handshake` (`role: "manager"`). Record flat `[OK]` / `[MISSING]` tool status explicitly—never treat missing tools as clean results.
    - Call `init_case` to SHA-256 hash and ingest the archive, single file, or folder into the case workspace.
 2. **`triage` (Pattern Hunting & Red-Team Entry Hypotheses):**
    - Call `advance_phase` -> `"triage"` (requires >= 1 evidence artifact).
@@ -61,6 +69,7 @@ If `target_path` is omitted, `vigil` falls back to `anchor.ioc.path` from `ref_f
 3. **`deep_dive` (Pattern Verification & System Dissection):**
    - Call `advance_phase` -> `"deep_dive"` (requires >= 1 finding).
    - Consult [references/deep_dissection.md](./references/deep_dissection.md). Verify each hypothesis using `deep_inspect` anchored to a valid `ref_finding_id`.
+   - If the single matching tool is `[MISSING]`, call `install_tool` for that specific tool; only if missing/failed, research alternatives in-memory via web lookup.
 4. **`synthesis` (Correlation & Report):**
    - Call `advance_phase` -> `"synthesis"` (requires `manager` completed or tool budget >= 80%) and call `export_utc_timeline` (`format: "json"` or `"csv"`).
    - Format the final output using [references/report_template.md](./references/report_template.md).
@@ -75,4 +84,4 @@ If `target_path` is omitted, `vigil` falls back to `anchor.ioc.path` from `ref_f
   - `BUDGET_EXCEEDED`: Stop further scans and report the remaining state/timeline limitation.
   - `TRANSITION_REJECTED`: Verify phase prerequisites (artifact ingested, >= 1 finding, or >= 80% budget).
   - `INVALID_PARAMS` / `INVALID_STATE`: Fix parameter names/types from the contract table above.
-  - `AGENT_EXEC_ERROR`: Usually missing `ref_finding_id`, missing `target_path`/`ioc.inode`, or `unavailable` external tool—fallback to `action: "read_file"` where applicable or report transparently.
+  - `AGENT_EXEC_ERROR`: Usually missing `ref_finding_id`, missing `target_path`/`ioc.inode`, or `[MISSING]` external tool—use `install_tool` for allowlisted catalog tools, fallback to `action: "read_file"` where applicable, or note web-researched alternatives in-memory only.
