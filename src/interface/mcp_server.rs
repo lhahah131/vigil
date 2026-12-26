@@ -154,7 +154,7 @@ fn tool_definitions() -> Value {
                     "case_id": { "type": "string" },
                     "role": { "type": "string" },
                     "ref_finding_id": { "type": "string" },
-                    "action": { "type": "string" },
+                    "action": { "type": "string", "description": "e.g. yara_scan, fls_list, icat_extract, vol_pslist, vol_netscan, vol_bash, strings, objdump, r2ghidra, or read" },
                     "target_path": { "type": "string" }
                 }
             }

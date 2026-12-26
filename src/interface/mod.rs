@@ -12,3 +12,4 @@ mod tui_chat;
 mod tui_commands;
 mod tui_models;
 mod ui_widgets;
+mod web_lookup;

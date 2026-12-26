@@ -180,11 +180,15 @@ fn extract_tar<R: Read>(
         }
 
         let archive_path = entry.path()?.into_owned();
+        let entry_type = entry.header().entry_type();
+        let raw_path = archive_path.to_string_lossy();
+        if entry_type == EntryType::Directory && matches!(raw_path.as_ref(), "." | "./" | ".\\") {
+            continue;
+        }
         let relative_path = validate_entry_path(&archive_path)?;
         let output_path = destination.join(&relative_path);
         ensure_within(destination, &output_path)?;
 
-        let entry_type = entry.header().entry_type();
         if entry_type == EntryType::Directory {
             if entry.size() != 0 {
                 return Err(ArchiveError::UnsupportedEntry(archive_path));
@@ -230,12 +234,16 @@ fn extract_tar<R: Read>(
 
 fn validate_entry_path(path: &Path) -> Result<PathBuf, ArchiveError> {
     let value = path.to_string_lossy();
-    let normalized = value.trim_end_matches('/');
+    let trimmed = value
+        .strip_prefix("./")
+        .or_else(|| value.strip_prefix(".\\"))
+        .unwrap_or(&value);
+    let normalized = trimmed.trim_end_matches('/');
     let has_windows_drive_prefix = normalized.as_bytes().get(1) == Some(&b':');
     let has_unsafe_segment = normalized
         .split(['/', '\\'])
         .any(|segment| segment.is_empty() || segment == "." || segment == "..");
-    let has_unsafe_component = path
+    let has_unsafe_component = Path::new(normalized)
         .components()
         .any(|component| !matches!(component, Component::Normal(_)));
 

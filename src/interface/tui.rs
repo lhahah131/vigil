@@ -6,7 +6,7 @@ use crate::core::case_vault::CaseVault;
 use crate::core::config::{AppConfig, ModelConfig};
 use crate::core::init_case::{InitCaseOptions, init_case};
 
-use super::prompt_library::PromptTemplate;
+use super::prompt_library::{self, PromptTemplate};
 use super::raw_input::read_interactive_line;
 use super::ui_widgets::{render_effort_slider, select_menu};
 use super::{tui_chat, tui_commands};
@@ -136,9 +136,20 @@ pub fn run_interactive_shell(
             "\x1b[90m{}\x1b[0m",
             super::raw_input::divider_line()
         )?;
-        let Some(line) =
-            read_interactive_line(tui_commands::SLASH_COMMANDS, &history, &mut stdout)?
-        else {
+        let mut autocomplete_owned: Vec<(String, String)> = tui_commands::SLASH_COMMANDS
+            .iter()
+            .map(|(cmd, desc)| ((*cmd).to_string(), (*desc).to_string()))
+            .collect();
+        if let Ok(prompts) = prompt_library::list_tui_prompts() {
+            for p in prompts {
+                autocomplete_owned.push((format!("/{}", p.name), p.description));
+            }
+        }
+        let autocomplete_refs: Vec<(&str, &str)> = autocomplete_owned
+            .iter()
+            .map(|(cmd, desc)| (cmd.as_str(), desc.as_str()))
+            .collect();
+        let Some(line) = read_interactive_line(&autocomplete_refs, &history, &mut stdout)? else {
             break;
         };
         let trimmed = line.trim();
@@ -154,7 +165,14 @@ pub fn run_interactive_shell(
             continue;
         }
 
-        if trimmed.starts_with('/') {
+        if let Some((prompt_cmd, remaining)) = extract_inline_prompt_command(trimmed) {
+            if !tui_commands::handle_slash_command(&mut session, &prompt_cmd, &mut stdout)? {
+                break;
+            }
+            if !remaining.is_empty() {
+                tui_chat::handle_prompt(&mut session, &remaining, &mut stdout)?;
+            }
+        } else if trimmed.starts_with('/') {
             if !tui_commands::handle_slash_command(&mut session, trimmed, &mut stdout)? {
                 break;
             }
@@ -220,6 +238,36 @@ pub(super) fn print_header<W: Write>(session: &ShellSession, out: &mut W) -> io:
 pub(crate) fn log_agent_event<W: Write>(out: &mut W, role: &str, message: &str) -> io::Result<()> {
     let (tag, color) = super::orchestrator::role_tag(role);
     writeln!(out, "  {color}{tag:<5}\x1b[0m {message}")
+}
+
+fn extract_inline_prompt_command(input: &str) -> Option<(String, String)> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    if let Some(idx) = tokens.iter().position(|&t| t == "/prompt") {
+        let (cmd_tokens, consumed) = match tokens.get(idx + 1).copied() {
+            Some("list") => (vec!["/prompt", "list"], 2),
+            Some("off") => (vec!["/prompt", "off"], 2),
+            Some("use") => match tokens.get(idx + 2).copied() {
+                Some(name) if prompt_library::load_tui_prompt(name).is_ok() => {
+                    (vec!["/prompt", "use", name], 3)
+                }
+                _ => (vec!["/prompt", "use"], 2),
+            },
+            _ => (vec!["/prompt"], 1),
+        };
+        let mut rest = Vec::with_capacity(tokens.len().saturating_sub(consumed));
+        rest.extend_from_slice(&tokens[..idx]);
+        rest.extend_from_slice(&tokens[idx + consumed..]);
+        return Some((cmd_tokens.join(" "), rest.join(" ")));
+    }
+    let idx = tokens.iter().position(|&t| {
+        t.strip_prefix('/')
+            .is_some_and(|name| prompt_library::load_tui_prompt(name).is_ok())
+    })?;
+    let name = &tokens[idx][1..];
+    let mut rest = Vec::with_capacity(tokens.len().saturating_sub(1));
+    rest.extend_from_slice(&tokens[..idx]);
+    rest.extend_from_slice(&tokens[idx + 1..]);
+    Some((format!("/prompt use {name}"), rest.join(" ")))
 }
 
 fn split_inline_slash_command(input: &str) -> Option<(&str, &str)> {
@@ -515,6 +563,36 @@ mod tests {
         assert!(bar.contains("manual"));
         assert!(bar.contains("local"));
         assert!(bar.contains("2.5k/100.0k (2.5%)"));
+    }
+
+    #[test]
+    fn extracts_inline_prompt_command_from_any_position() {
+        assert_eq!(
+            extract_inline_prompt_command("/prompt analisa @report.txt"),
+            Some(("/prompt".to_string(), "analisa @report.txt".to_string()))
+        );
+        assert_eq!(
+            extract_inline_prompt_command("analisa /prompt @report.txt"),
+            Some(("/prompt".to_string(), "analisa @report.txt".to_string()))
+        );
+        assert_eq!(
+            extract_inline_prompt_command("analisa @report.txt /prompt use flag-verification"),
+            Some((
+                "/prompt use flag-verification".to_string(),
+                "analisa @report.txt".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_inline_prompt_command("/prompt"),
+            Some(("/prompt".to_string(), String::new()))
+        );
+        assert_eq!(
+            extract_inline_prompt_command("/flag-verification analisa @report.txt"),
+            Some((
+                "/prompt use flag-verification".to_string(),
+                "analisa @report.txt".to_string()
+            ))
+        );
     }
 
     #[test]

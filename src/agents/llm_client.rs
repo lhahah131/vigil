@@ -1,8 +1,24 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel() {
+    CANCEL_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_cancel() {
+    CANCEL_REQUESTED.store(false, Ordering::Relaxed);
+}
+
+pub fn is_cancelled() -> bool {
+    CANCEL_REQUESTED.load(Ordering::Relaxed)
+}
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -338,13 +354,44 @@ fn post_json_via_curl(
             .map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|err| LlmClientError::RequestFailed(err.to_string()))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LlmClientError::RequestFailed(
+                "cancelled by operator".to_string(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+            Err(err) => return Err(LlmClientError::RequestFailed(err.to_string())),
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         return Err(LlmClientError::RequestFailed(format!(
             "{} {}",
             stderr.trim(),
@@ -352,7 +399,7 @@ fn post_json_via_curl(
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 fn escape_curl_cfg(value: &str) -> String {

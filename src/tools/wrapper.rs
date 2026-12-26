@@ -283,6 +283,22 @@ pub fn run_icat(
     run_command_bounded(binary, &args, Some(evidence_root), limits)
 }
 
+/// Runs a binary analysis CLI tool (`strings`, `objdump`, `r2`) with `--` before the jailed target path.
+pub fn run_binary_tool(
+    capability: &BinaryCapability,
+    pre_args: &[&str],
+    target_rel: &Path,
+    evidence_root: &Path,
+    limits: SubprocessLimits,
+) -> Result<SubprocessOutput, ToolExecError> {
+    let binary = require_available_binary(capability)?;
+    let jailed_target = resolve_jailed_path(evidence_root, target_rel)?;
+    let mut args: Vec<OsString> = pre_args.iter().map(OsString::from).collect();
+    args.push(OsString::from("--"));
+    args.push(jailed_target.into_os_string());
+    run_command_bounded(binary, &args, Some(evidence_root), limits)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -321,5 +337,14 @@ mod tests {
             SubprocessLimits::default(),
         );
         assert!(matches!(result, Err(ToolExecError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn binary_tool_places_double_dash_before_target() {
+        let cap = BinaryCapability::Unavailable {
+            reason: "'strings' was not found in PATH".to_string(),
+        };
+        let err = run_binary_tool(&cap, &["-n", "6"], Path::new("-weird.bin"), Path::new("."), SubprocessLimits::default());
+        assert!(matches!(err, Err(ToolExecError::CapabilityUnavailable(_))));
     }
 }

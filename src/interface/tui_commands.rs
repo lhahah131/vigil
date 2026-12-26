@@ -31,6 +31,14 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/capabilities", "Detect yara, fls, icat, and vol in PATH"),
     (
+        "/install-tool <pkg|git_url>",
+        "Install approved package or git repo CLI tool",
+    ),
+    (
+        "/web <query|https_url>",
+        "Search open web or summarize URL (in-memory)",
+    ),
+    (
         "/mesh-test",
         "Handshake all models in [[orchestrator.models]]",
     ),
@@ -57,8 +65,8 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model <name>", "Switch active model (single mode)"),
     ("/models", "Enable or disable configured models"),
     (
-        "/prompt [list|use <name>|off]",
-        "Select one investigation prompt",
+        "/prompt [list|off]",
+        "List prompt tags (use /<name> <task>)",
     ),
     (
         "/orchestrator <on|off>",
@@ -68,6 +76,18 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/exit", "Exit interactive shell"),
 ];
 
+fn apply_prompt<W: Write>(session: &mut ShellSession, name: &str, out: &mut W) -> io::Result<()> {
+    match prompt_library::load_tui_prompt(name) {
+        Ok(prompt) => {
+            let name = prompt.name.clone();
+            session.active_prompt = Some(prompt);
+            log_agent_event(out, "manager", &format!("investigation prompt -> {name}"))?;
+        }
+        Err(error) => writeln!(out, "  \x1b[31mprompt load error:\x1b[0m {error}")?,
+    }
+    Ok(())
+}
+
 fn handle_prompt_command<W: Write>(
     session: &mut ShellSession,
     args: &[&str],
@@ -75,90 +95,56 @@ fn handle_prompt_command<W: Write>(
 ) -> io::Result<()> {
     match args {
         [] | ["list"] => {
-            let prompts = match prompt_library::list_prompts() {
+            let prompts = match prompt_library::list_tui_prompts() {
                 Ok(prompts) => prompts,
                 Err(error) => {
                     writeln!(out, "  \x1b[31mprompt list error:\x1b[0m {error}")?;
                     return Ok(());
                 }
             };
-            writeln!(out, "  Available investigation prompts:")?;
-            for prompt in prompts {
-                let active = if session
-                    .active_prompt
-                    .as_ref()
-                    .is_some_and(|selected| selected.name == prompt.name)
-                {
-                    " \x1b[32m(active)\x1b[0m"
-                } else {
-                    ""
-                };
-                writeln!(
-                    out,
-                    "    \x1b[36m{}\x1b[0m — {}{active}",
-                    prompt.name, prompt.description
-                )?;
+            writeln!(out, "  Available prompt tags:")?;
+            for p in prompts {
+                let active = if session.active_prompt.as_ref().is_some_and(|s| s.name == p.name) { " \x1b[32m(active)\x1b[0m" } else { "" };
+                writeln!(out, "    \x1b[36m/{}\x1b[0m — {}{active}", p.name, p.description)?;
             }
-            if let Some(directory) = prompt_library::custom_prompt_directory() {
-                writeln!(out, "  Add custom .md prompts in: {}", directory.display())?;
+            if let Some(dir) = prompt_library::custom_prompt_directory() {
+                writeln!(out, "  Custom .md prompts: {}", dir.display())?;
             }
-            writeln!(
-                out,
-                "  Select one with /prompt use <name>; only that guide is sent."
-            )?;
+            writeln!(out, "  Usage: /<name> <instruction> @<file>  (or /prompt off to clear)")?;
         }
-        ["use", name] => {
-            let prompt = match prompt_library::load_prompt(name) {
-                Ok(prompt) => prompt,
+        ["use"] => {
+            let prompts = match prompt_library::list_tui_prompts() {
+                Ok(prompts) => prompts,
                 Err(error) => {
-                    writeln!(out, "  \x1b[31mprompt load error:\x1b[0m {error}")?;
+                    writeln!(out, "  \x1b[31mprompt list error:\x1b[0m {error}")?;
                     return Ok(());
                 }
             };
-            let preview_limit = 1200;
-            let preview_end = prompt
-                .content
-                .char_indices()
-                .map(|(index, ch)| index + ch.len_utf8())
-                .take_while(|&end| end <= preview_limit)
-                .last()
-                .unwrap_or(0);
-            writeln!(
-                out,
-                "  Preview: {} (~{} tokens)\n{}",
-                prompt.name,
-                prompt.content.len().div_ceil(4),
-                &prompt.content[..preview_end]
-            )?;
-            if preview_end < prompt.content.len() {
-                writeln!(
-                    out,
-                    "  \x1b[90m[preview truncated; full prompt remains intact]\x1b[0m"
-                )?;
-            }
-            match select_menu(
-                "Apply this prompt for the current shell session?",
-                &["Apply prompt", "Cancel"],
-                out,
-            )? {
-                Some(0) => {
-                    let name = prompt.name.clone();
-                    session.active_prompt = Some(prompt);
-                    log_agent_event(out, "manager", &format!("investigation prompt -> {name}"))?;
+            let mut options: Vec<String> = prompts
+                .iter()
+                .map(|p| {
+                    let active = if session.active_prompt.as_ref().is_some_and(|s| s.name == p.name) { " (active)" } else { "" };
+                    format!("/{} — {}{active}", p.name, p.description)
+                })
+                .collect();
+            let off_idx = options.len();
+            options.push("off (disable active prompt)".to_string());
+            let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+            match select_menu("Select Prompt Tag", &labels, out)? {
+                Some(idx) if idx == off_idx => {
+                    session.active_prompt = None;
+                    log_agent_event(out, "manager", "additional investigation prompt -> off")?;
                 }
-                _ => writeln!(out, "  \x1b[33mprompt selection cancelled\x1b[0m")?,
+                Some(idx) => apply_prompt(session, &prompts[idx].name, out)?,
+                None => writeln!(out, "  \x1b[33mprompt selection cancelled\x1b[0m")?,
             }
         }
+        ["use", name] => apply_prompt(session, name, out)?,
         ["off"] => {
             session.active_prompt = None;
             log_agent_event(out, "manager", "additional investigation prompt -> off")?;
         }
-        _ => {
-            writeln!(
-                out,
-                "  \x1b[33musage:\x1b[0m /prompt [list] | /prompt use <name> | /prompt off"
-            )?;
-        }
+        _ => writeln!(out, "  \x1b[33musage:\x1b[0m /prompt [list|off]  or  /<name> <instruction> @<file>")?,
     }
     Ok(())
 }
@@ -210,14 +196,23 @@ pub(super) fn handle_slash_command<W: Write>(
                 session.config.orchestrator.models.len()
             )?;
             for m in &session.config.orchestrator.models {
+                let key_display = m
+                    .api_key_env
+                    .as_deref()
+                    .map(|k| {
+                        let is_env_name = !k.is_empty()
+                            && k.bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                        if is_env_name { k } else { "<REDACTED>" }
+                    })
+                    .unwrap_or("none");
                 writeln!(
                     out,
-                    "    - {} ({:?} / {}) endpoint={} key_env={}",
+                    "    - {} ({:?} / {}) endpoint={} key_env={key_display}",
                     m.name,
                     m.provider,
                     m.model,
                     m.endpoint.as_deref().unwrap_or("default"),
-                    m.api_key_env.as_deref().unwrap_or("none")
                 )?;
             }
         }
@@ -235,6 +230,33 @@ pub(super) fn handle_slash_command<W: Write>(
                 "{}",
                 serde_json::to_string_pretty(&caps).unwrap_or_default()
             )?;
+        }
+        "/install-tool" => {
+            let Some(target) = parts.get(1).copied() else {
+                writeln!(out, "  \x1b[33musage:\x1b[0m /install-tool <pkg|https://git-url>")?;
+                return Ok(true);
+            };
+            if !confirm_action(session, &format!("install_tool {target}"), "operator", out)? {
+                return Ok(true);
+            }
+            match super::evidence_inspector::install_operator_target(target) {
+                Ok(msg) => log_agent_event(out, "sys", &msg)?,
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
+        }
+        "/web" => {
+            let query = input.strip_prefix("/web").unwrap_or("").trim();
+            if query.is_empty() {
+                writeln!(out, "  \x1b[33musage:\x1b[0m /web <query|https://url>")?;
+                return Ok(true);
+            }
+            match super::web_lookup::run_web_query_or_url(query) {
+                Ok((action, summary)) => {
+                    log_agent_event(out, "web", &action)?;
+                    writeln!(out, "{summary}")?;
+                }
+                Err(err) => writeln!(out, "  \x1b[31merror:\x1b[0m {err}")?,
+            }
         }
         "/mesh-test" => {
             let report = verify_model_mesh(&session.config, session.active_case.as_mut());

@@ -8,6 +8,12 @@ use super::case_state::EvidenceManifestEntry;
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
 pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();

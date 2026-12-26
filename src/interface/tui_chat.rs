@@ -39,22 +39,8 @@ pub(super) fn handle_prompt<W: Write>(
             }
         }
         if !case.findings.is_empty() {
-            let lines: Vec<String> = case
-                .findings
-                .iter()
-                .take(25)
-                .map(|f| {
-                    format!(
-                        "- [{}] ({:?}) {}: {}",
-                        f.finding_id, f.reported_by, f.category, f.summary
-                    )
-                })
-                .collect();
-            evidence_context = format!(
-                "\n\nCase findings ({}):\n{}",
-                case.case_id,
-                lines.join("\n")
-            );
+            let brief = super::orchestrator::format_findings_brief(case);
+            evidence_context = format!("\n\nCase findings ({}):\n{brief}", case.case_id);
         }
         if let Some(entry) = case.evidence_manifest.first() {
             let extracted = session
@@ -62,16 +48,12 @@ pub(super) fn handle_prompt<W: Write>(
                 .root()
                 .join(&case.case_id)
                 .join(&entry.extracted_dir);
-            let budget = if evidence_context.is_empty() {
-                8192
-            } else {
-                4096
-            };
-            let (preview, pending) =
-                super::orchestrator::read_evidence_preview(&extracted, 6, budget);
+            let (preview, pending, loaded) =
+                super::orchestrator::read_evidence_preview_for_prompt(&extracted, prompt, 16, 16_384);
             pending_tools = pending;
             extracted_dir = Some(extracted);
             source_display = entry.source_path.display().to_string();
+            let _ = super::orchestrator::log_evidence_summary(out, case, &loaded);
             if let Some(text) = preview {
                 evidence_context
                     .push_str(&format!("\n\nEvidence preview ({source_display}):\n{text}"));
@@ -139,6 +121,41 @@ pub(super) fn handle_prompt<W: Write>(
                 res.total_tokens, used_model.name, res.prompt_tokens, res.completion_tokens
             )?;
 
+            if let Some(web_notes) = super::web_lookup::collect_web_notes(&res.reply, out) {
+                let web_prompt = format!(
+                    "{prompt}\n\nPrevious answer:\n{}\n\nOpen-web reference points (summarize relevant points concisely for the operator):\n{}",
+                    res.reply.trim(),
+                    super::orchestrator::wrap_untrusted_evidence(&web_notes)
+                );
+                if let Ok(Ok((web_model, web_res))) = super::orchestrator::run_with_spinner(
+                    "web",
+                    &format!("summarizing open-web notes via '{}'...", model.name),
+                    out,
+                    || {
+                        chat_with_fallback(
+                            &model,
+                            &all_models,
+                            &system_prompt,
+                            &web_prompt,
+                            timeout,
+                            &mut io::sink(),
+                        )
+                    },
+                ) {
+                    session.session_tokens =
+                        session.session_tokens.saturating_add(web_res.total_tokens);
+                    writeln!(out, "\n{}\n", web_res.reply.trim())?;
+                    writeln!(
+                        out,
+                        "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
+                        web_res.total_tokens,
+                        web_model.name,
+                        web_res.prompt_tokens,
+                        web_res.completion_tokens
+                    )?;
+                }
+            }
+
             if !pending_tools.is_empty() {
                 let mut allow_all = session.allow_all;
                 let installed =
@@ -148,7 +165,8 @@ pub(super) fn handle_prompt<W: Write>(
                     session.mode = ExecutionMode::Auto;
                 }
                 if installed && let Some(dir) = &extracted_dir {
-                    let (new_preview, _) = super::orchestrator::read_evidence_preview(dir, 6, 8192);
+                    let (new_preview, _) =
+                        super::orchestrator::read_evidence_preview(dir, 16, 12288);
                     if let Some(text) = new_preview {
                         let retry_prompt = format!(
                             "{prompt}\n\nUpdated evidence after installing missing tools ({source_display}):\n{}",

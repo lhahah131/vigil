@@ -48,6 +48,9 @@ pub struct CapabilitiesReport {
     pub fls: BinaryCapability,
     pub icat: BinaryCapability,
     pub vol: BinaryCapability,
+    pub strings: BinaryCapability,
+    pub objdump: BinaryCapability,
+    pub r2: BinaryCapability,
 }
 
 impl CapabilitiesReport {
@@ -60,7 +63,15 @@ impl CapabilitiesReport {
             fls,
             icat,
             vol: detect_binary(config.tools.vol.as_deref(), "vol"),
+            // ponytail: PATH lookup only; add AppConfig.tools fields if custom paths are needed
+            strings: detect_binary(None, "strings"),
+            objdump: detect_binary(None, "objdump"),
+            r2: detect_binary(None, "r2"),
         }
+    }
+
+    pub fn detect_optional(name: &str) -> BinaryCapability {
+        detect_binary(None, name)
     }
 }
 

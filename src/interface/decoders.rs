@@ -6,11 +6,15 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
     for raw in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']')
     }) {
-        if count >= 8 || raw.len() < 8 {
+        if count >= 8 || raw.len() < 6 {
             continue;
         }
-        let tok = raw.trim();
-        if seen.contains(&tok) {
+        let raw_trimmed = raw.trim();
+        let (from_kv, tok) = match raw_trimmed.split_once('=') {
+            Some((k, v)) if !k.is_empty() && v.len() >= 6 && !v.contains('=') => (true, v),
+            _ => (false, raw_trimmed),
+        };
+        if tok.len() < 6 || seen.contains(&tok) {
             continue;
         }
 
@@ -25,11 +29,16 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
             continue;
         }
 
-        if tok.len() >= 12
+        let min_hex = if from_kv { 6 } else { 12 };
+        if tok.len() >= min_hex
             && tok.len() % 2 == 0
             && tok.bytes().all(|b| b.is_ascii_hexdigit())
             && let Some(dec) = decode_hex(tok)
-            && is_mostly_printable(&dec)
+            && (if from_kv {
+                !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            } else {
+                is_mostly_printable(&dec)
+            })
         {
             seen.push(tok);
             out.push_str(&format!("- Hex: {tok} -> {dec}\n"));
@@ -72,12 +81,17 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
             continue;
         }
 
-        if tok.len() >= 12
+        let padded_b64 = tok.ends_with('=') && tok.len() >= 8 && tok.len() % 4 == 0;
+        if (tok.len() >= 12 || padded_b64)
             && tok
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
             && let Some(dec) = decode_base64(tok)
-            && is_mostly_printable(&dec)
+            && (if padded_b64 && tok.len() < 12 {
+                !dec.is_empty() && dec.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            } else {
+                is_mostly_printable(&dec)
+            })
         {
             seen.push(tok);
             out.push_str(&format!("- Base64: {tok} -> {dec}\n"));
@@ -105,6 +119,25 @@ fn recover_ocr_base32_flag(token: &str) -> Option<(String, String)> {
     for changes in (1..=4).rev() {
         if let Some(recovered) = find_ocr_base32_flag(&mut candidate, &ambiguous, 0, changes) {
             return Some(recovered);
+        }
+    }
+    if token.len() % 8 == 1 && token.len() >= 17 {
+        let bytes = token.as_bytes();
+        for i in 0..bytes.len() {
+            let is_dup_or_noise = (i + 1 < bytes.len()
+                && (bytes[i] == bytes[i + 1] || ocr_base32_alternate(bytes[i]) == Some(bytes[i + 1])))
+                || matches!(bytes[i], b'0' | b'1' | b'8' | b'9');
+            if !is_dup_or_noise {
+                continue;
+            }
+            let mut shortened = Vec::with_capacity(bytes.len() - 1);
+            shortened.extend_from_slice(&bytes[..i]);
+            shortened.extend_from_slice(&bytes[i + 1..]);
+            if let Ok(s) = std::str::from_utf8(&shortened)
+                && let Some(recovered) = recover_ocr_base32_flag(s)
+            {
+                return Some(recovered);
+            }
         }
     }
     None
@@ -279,5 +312,22 @@ mod tests {
             decoded.contains("REDLIMIT{m4g1c_byt35_d0nt_l13}"),
             "{decoded}"
         );
+    }
+
+    #[test]
+    fn decodes_short_hex_from_key_value_marker() {
+        let decoded = auto_decode_findings("# SIMULATED_CRON_PERSISTENCE marker=306b7d");
+        assert!(decoded.contains("Hex: 306b7d -> 0k}"), "{decoded}");
+        let b64 = auto_decode_findings(r#"$b = base64_decode("ZDNiXw==");"#);
+        assert!(b64.contains("Base64: ZDNiXw== -> d3b_"), "{b64}");
+    }
+
+    #[test]
+    fn recovers_flag_when_ocr_inserts_duplicate_confusable_char() {
+        let sample = "KICUITCIIVEVI63NGRTTCY27MJ4XIMZVLS5SDA3TULSWDCM35";
+        let decoded = auto_decode_findings(sample);
+
+        assert!(decoded.contains("Base32 OCR candidate (verify)"), "{decoded}");
+        assert!(decoded.contains("REDLIMIT{m4g1c_byt35_d0nt_l13}"), "{decoded}");
     }
 }

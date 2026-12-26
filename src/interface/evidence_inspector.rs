@@ -19,16 +19,43 @@ pub(crate) fn read_evidence_preview(
     max_files: usize,
     max_total_bytes: usize,
 ) -> (Option<String>, Vec<PendingToolRequest>) {
+    let (text, pending, _) = read_evidence_preview_for_prompt(dir, "", max_files, max_total_bytes);
+    (text, pending)
+}
+
+pub(crate) fn read_evidence_preview_for_prompt(
+    dir: &Path,
+    prompt: &str,
+    max_files: usize,
+    max_total_bytes: usize,
+) -> (Option<String>, Vec<PendingToolRequest>, Vec<String>) {
     let mut files = Vec::new();
     let mut pending = Vec::new();
     collect_files_sorted(dir, &mut files);
+    let keywords: Vec<String> = prompt
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-' | '/'))
+        .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| s.len() >= 3)
+        .collect();
+    files.sort_by_key(|p| {
+        let rel = p
+            .strip_prefix(dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let prompt_match = u8::from(!keywords.iter().any(|kw| rel.contains(kw)));
+        (prompt_match, evidence_priority(p), p.clone())
+    });
     if files.is_empty() {
-        return (None, pending);
+        return (None, pending, Vec::new());
     }
 
     let mut out = String::new();
+    let mut loaded_names = Vec::new();
     let mut remaining = max_total_bytes;
     let total_files = files.len();
+    let target_count = total_files.min(max_files).max(1);
+    let per_file_cap = (max_total_bytes / target_count).max(1200);
     let mut shown = 0usize;
     let mut truncated = false;
     for path in files.into_iter().take(max_files) {
@@ -43,18 +70,22 @@ pub(crate) fn read_evidence_preview(
             .strip_prefix(dir)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| path.display().to_string());
+        let file_budget = remaining.min(per_file_cap);
         let body = redact_secrets(&describe_evidence_file(
             &path,
             &bytes,
-            remaining,
+            file_budget.max(4096),
             &mut pending,
         ));
-        let used = body.len().min(remaining);
-        if used < body.len() {
+        let snippet = if body.len() <= file_budget {
+            body
+        } else {
             truncated = true;
-        }
-        out.push_str(&format!("--- {rel} ---\n{}\n", &body[..used]));
-        remaining = remaining.saturating_sub(used);
+            clip_head_tail(&body, file_budget)
+        };
+        out.push_str(&format!("--- {rel} ---\n{snippet}\n"));
+        remaining = remaining.saturating_sub(snippet.len());
+        loaded_names.push(rel);
         shown += 1;
     }
     if total_files > shown {
@@ -66,7 +97,33 @@ pub(crate) fn read_evidence_preview(
         ));
     }
     let text = if out.is_empty() { None } else { Some(out) };
-    (text, pending)
+    (text, pending, loaded_names)
+}
+
+fn clip_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes || max_bytes < 64 {
+        return text.chars().take(max_bytes).collect();
+    }
+    let marker = "\n[... middle omitted ...]\n";
+    let avail = max_bytes.saturating_sub(marker.len());
+    let head_len = (avail * 60) / 100;
+    let tail_len = avail.saturating_sub(head_len);
+    let head_end = text
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&n| n <= head_len)
+        .last()
+        .unwrap_or(0);
+    let tail_target = text.len().saturating_sub(tail_len);
+    let tail_start = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| i >= tail_target)
+        .unwrap_or(text.len());
+    if head_end >= tail_start {
+        return text.to_string();
+    }
+    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
 }
 
 pub(crate) fn resolve_pending_tools(pending: &[PendingToolRequest], allow_all: &mut bool) -> bool {
@@ -250,16 +307,11 @@ fn describe_evidence_file(
                 "[HANDOFF -> rea: {kind} detected; path='{}' sha256='{sha}' — route to rea for reverse engineering]\n",
                 path.display()
             ));
+            inspect_binary_on_demand(path, &mut report, pending, max_bytes / 2);
         }
 
         if let Some(trailing) = detect_trailing_payload(kind, bytes) {
             report.push_str(&trailing);
-        }
-
-        let decoded = auto_decode_findings(&report);
-        if !decoded.is_empty() {
-            report.push_str("[AUTO-DECODED]\n");
-            report.push_str(&decoded);
         }
 
         let strings_preview = extract_printable_strings(bytes, 6, max_bytes / 2);
@@ -268,23 +320,42 @@ fn describe_evidence_file(
             report.push_str(&strings_preview);
             report.push('\n');
         }
+
+        let decoded = auto_decode_findings(&report);
+        if !decoded.is_empty() {
+            report.push_str("[AUTO-DECODED]\n");
+            report.push_str(&decoded);
+        }
         return report;
     }
 
     let sample = &bytes[..bytes.len().min(max_bytes)];
     let nul_count = sample.iter().filter(|&&b| b == 0).count();
-    if !sample.is_empty() && nul_count * 10 > sample.len() {
+    let non_text = sample
+        .iter()
+        .filter(|&&b| !matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+        .count();
+    let is_binary_ext = matches!(ext.as_str(), "bin" | "raw" | "img" | "dmp" | "mem");
+    if !sample.is_empty()
+        && (is_binary_ext || nul_count * 10 > sample.len() || non_text * 4 > sample.len())
+    {
         let sha = crate::core::evidence::sha256_file(path).unwrap_or_else(|_| "unavailable".into());
         let mut report = format!(
             "[BINARY DATA: size={} bytes, unknown format]\n[HANDOFF -> rea: unknown/encrypted binary; path='{}' sha256='{sha}' — route to rea if needed]\n",
             bytes.len(),
             path.display()
         );
+        inspect_binary_on_demand(path, &mut report, pending, max_bytes / 2);
         let strings_preview = extract_printable_strings(bytes, 6, max_bytes.saturating_sub(128));
         if !strings_preview.is_empty() {
             report.push_str("[PRINTABLE STRINGS]\n");
             report.push_str(&strings_preview);
             report.push('\n');
+        }
+        let decoded = auto_decode_findings(&report);
+        if !decoded.is_empty() {
+            report.push_str("[AUTO-DECODED]\n");
+            report.push_str(&decoded);
         }
         return report;
     }
@@ -312,7 +383,10 @@ fn prompt_and_install_apt_tool(
     reason: &str,
     allow_all: &mut bool,
 ) -> bool {
-    if cfg!(test) || !cfg!(target_os = "linux") || !tool_exists("apt-get") {
+    let has_pkg_mgr = (cfg!(target_os = "linux") && tool_exists("apt-get"))
+        || (cfg!(target_os = "macos") && tool_exists("brew"))
+        || (cfg!(target_os = "windows") && tool_exists("winget"));
+    if cfg!(test) || !has_pkg_mgr {
         return false;
     }
     let mut stdout = io::stdout();
@@ -350,21 +424,7 @@ fn prompt_and_install_apt_tool(
     }
 
     let _ = stdout.flush();
-    let is_root = std::env::var("EUID")
-        .or_else(|_| std::env::var("UID"))
-        .map(|v| v == "0")
-        .unwrap_or(false);
-    let ok = if is_root || !tool_exists("sudo") {
-        std::process::Command::new("apt-get")
-            .args(["install", "-y", apt_pkg])
-            .status()
-    } else {
-        std::process::Command::new("sudo")
-            .args(["apt-get", "install", "-y", apt_pkg])
-            .status()
-    }
-    .map(|s| s.success())
-    .unwrap_or(false);
+    let ok = run_pkg_install(apt_pkg);
 
     if ok {
         let _ = log_step_done(
@@ -384,16 +444,253 @@ fn prompt_and_install_apt_tool(
     ok
 }
 
-fn run_readonly_tool(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        None
+fn inspect_binary_on_demand(
+    path: &Path,
+    report: &mut String,
+    pending: &mut Vec<PendingToolRequest>,
+    max_tool_bytes: usize,
+) {
+    let p = path.to_string_lossy();
+    let cap = max_tool_bytes.max(512);
+    if let Some(out) = run_readonly_tool_bounded("file", &["-b", p.as_ref()], cap) {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            report.push_str(&format!("[FILE]: {trimmed}\n"));
+        }
     }
+    if crate::tools::capability::CapabilitiesReport::detect_optional("binwalk").is_available() {
+        if let Some(out) = run_readonly_tool_bounded("binwalk", &["-q", p.as_ref()], cap) {
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                report.push_str("[BINWALK]\n");
+                report.push_str(trimmed);
+                report.push('\n');
+            }
+        }
+    } else {
+        pending.push(PendingToolRequest {
+            bin: "binwalk",
+            apt_pkg: "binwalk",
+            reason: format!("binary carving scan for {}", path.display()),
+        });
+        report.push_str("[TOOL UNAVAILABLE: 'binwalk' not installed — install binwalk for embedded file carving]\n");
+    }
+    if crate::tools::capability::CapabilitiesReport::detect_optional("rea").is_available() {
+        if let Some(out) = run_readonly_tool_bounded("rea", &[p.as_ref()], cap) {
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                report.push_str("[REA]\n");
+                report.push_str(trimmed);
+                report.push('\n');
+            }
+        }
+    } else {
+        let mut ran_fallback = false;
+        for (bin, apt_pkg, label, args) in [
+            ("objdump", "binutils", "OBJDUMP", vec!["-d", "--", p.as_ref()]),
+            ("r2", "radare2", "R2GHIDRA", vec!["-q", "-c", "aaa; pdg @ main", "--", p.as_ref()]),
+        ] {
+            if crate::tools::capability::CapabilitiesReport::detect_optional(bin).is_available() {
+                if let Some(out) = run_readonly_tool_bounded(bin, &args, cap) {
+                    let trimmed = out.trim();
+                    if !trimmed.is_empty() {
+                        report.push_str(&format!("[{label}]\n{trimmed}\n"));
+                        ran_fallback = true;
+                    }
+                }
+            } else {
+                pending.push(PendingToolRequest {
+                    bin,
+                    apt_pkg,
+                    reason: format!("binary RE analysis for {}", path.display()),
+                });
+            }
+        }
+        if !ran_fallback {
+            report.push_str("[TOOL UNAVAILABLE: 'objdump'/'r2' not available in PATH — run /install-tool binutils or /install-tool radare2]\n");
+        }
+    }
+}
+
+fn run_pkg_install(pkg: &str) -> bool {
+    if cfg!(target_os = "macos") && tool_exists("brew") {
+        return std::process::Command::new("brew")
+            .args(["install", pkg])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    if cfg!(target_os = "windows") && tool_exists("winget") {
+        return std::process::Command::new("winget")
+            .args(["install", "--exact", "--accept-package-agreements", pkg])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    let is_root = std::env::var("EUID")
+        .or_else(|_| std::env::var("UID"))
+        .map(|v| v == "0")
+        .unwrap_or(false);
+    let ok = if is_root || !tool_exists("sudo") {
+        std::process::Command::new("apt-get")
+            .args(["install", "-y", pkg])
+            .status()
+    } else {
+        std::process::Command::new("sudo")
+            .args(["apt-get", "install", "-y", pkg])
+            .status()
+    }
+    .map(|s| s.success())
+    .unwrap_or(false);
+    if !ok && pkg == "radare2" {
+        return install_radare2_from_source();
+    }
+    ok
+}
+
+fn install_radare2_from_source() -> bool {
+    if !tool_exists("git") {
+        return false;
+    }
+    let dir = std::env::temp_dir().join(format!("vigil-radare2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "--depth", "1", "https://github.com/radareorg/radare2"])
+        .arg(&dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !cloned {
+        let _ = std::fs::remove_dir_all(&dir);
+        return false;
+    }
+    let installed = std::process::Command::new(dir.join("sys/install.sh"))
+        .current_dir(&dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    if installed && tool_exists("r2pm") {
+        let _ = std::process::Command::new("r2pm").args(["-U"]).status();
+        let _ = std::process::Command::new("r2pm").args(["-ci", "r2ghidra"]).status();
+    }
+    installed
+}
+
+pub(crate) fn install_operator_target(target: &str) -> Result<String, String> {
+    if target.is_empty()
+        || target.bytes().any(|b| b.is_ascii_control() || matches!(b, b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<'))
+    {
+        return Err("invalid target: unsafe characters".to_string());
+    }
+    if target.trim_end_matches('/').ends_with("radareorg/radare2") {
+        return if install_radare2_from_source() {
+            Ok("installed radare2 from source (+ attempted r2ghidra)".to_string())
+        } else {
+            Err("failed to install radare2 from source (ensure git and build tools are available)".to_string())
+        };
+    }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        // ponytail: tries cargo then pipx/pip3 directly; add Makefile/cmake if non-Rust/Python tools need it
+        if tool_exists("cargo")
+            && std::process::Command::new("cargo")
+                .args(["install", "--git", target])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        {
+            return Ok(format!("installed via cargo from {target}"));
+        }
+        let pip_url = format!("git+{target}");
+        for (bin, args) in [
+            ("pipx", vec!["install", pip_url.as_str()]),
+            ("pip3", vec!["install", "--user", pip_url.as_str()]),
+        ] {
+            if tool_exists(bin)
+                && std::process::Command::new(bin)
+                    .args(&args)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            {
+                return Ok(format!("installed via {bin} from {target}"));
+            }
+        }
+        return Err(format!("could not auto-install git repo {target} (tried cargo/pipx/pip3)"));
+    }
+    if run_pkg_install(target) {
+        Ok(format!("installed package '{target}'"))
+    } else {
+        Err(format!("package install failed for '{target}'"))
+    }
+}
+
+fn run_readonly_tool_bounded(program: &str, args: &[&str], max_bytes: usize) -> Option<String> {
+    let text = run_readonly_tool(program, args)?;
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    let end = text
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&n| n <= max_bytes)
+        .last()
+        .unwrap_or(0);
+    Some(format!("{}\n[TRUNCATED]", &text[..end]))
+}
+
+fn run_readonly_tool(program: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut timed_out = false;
+    let status = loop {
+        if crate::agents::llm_client::is_cancelled() || Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
+        }
+    };
+    let ok = status.is_some_and(|s| s.success());
+    let stdout_text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    if !cfg!(test) && io::IsTerminal::is_terminal(&io::stdout()) {
+        let preview_args: Vec<&str> = args
+            .iter()
+            .map(|a| Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or(a))
+            .collect();
+        let label = if ok {
+            format!("✓ ({} bytes)", stdout_text.len())
+        } else if timed_out {
+            "✗ (timeout/stopped)".to_string()
+        } else {
+            "✗ (failed)".to_string()
+        };
+        let mut stdout = io::stdout();
+        let _ = log_agent_event(&mut stdout, "cmd", &format!("{program} {}  {label}", preview_args.join(" ")));
+    }
+    if ok { Some(stdout_text) } else { None }
 }
 
 fn extract_printable_strings(bytes: &[u8], min_len: usize, max_out: usize) -> String {
@@ -418,6 +715,34 @@ fn extract_printable_strings(bytes: &[u8], min_len: usize, max_out: usize) -> St
         out.push('\n');
     }
     out
+}
+
+fn evidence_priority(path: &Path) -> u8 {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "auth.log" || name == "secure" || name == "access.log" {
+        0
+    } else if matches!(
+        name.as_str(),
+        "ld.so.preload" | "authorized_keys" | "passwd" | ".env"
+    ) || lower.contains("/cron")
+        || lower.contains("/systemd/")
+    {
+        1
+    } else if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("php" | "sh" | "py" | "pl" | "bin")
+    ) || name.starts_with('.')
+    {
+        2
+    } else if name.ends_with(".html") || name.ends_with(".htm") {
+        4
+    } else {
+        3
+    }
 }
 
 fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -467,5 +792,12 @@ mod tests {
         assert!(report.contains("TRAILING PAYLOAD"));
         assert!(report.contains("SUSPICIOUS"));
         assert!(report.contains("PNG IEND"));
+    }
+
+    #[test]
+    fn rejects_unsafe_install_targets() {
+        assert!(install_operator_target("").is_err());
+        assert!(install_operator_target("foo;rm -rf /").is_err());
+        assert!(install_operator_target("https://example.com/a|b").is_err());
     }
 }

@@ -19,7 +19,9 @@ use crate::tools::timeline::{
     TimelineExportError, TimelineExportResult, TimelineFormat, export_utc_timeline,
 };
 use crate::tools::volatility::{VolatilityPlugin, run_volatility};
-use crate::tools::wrapper::{SubprocessLimits, ToolExecError, run_fls, run_icat, run_yara};
+use crate::tools::wrapper::{
+    SubprocessLimits, ToolExecError, run_binary_tool, run_fls, run_icat, run_yara,
+};
 use crate::tools::{JailError, read_jailed_file_bounded};
 
 use super::mesh::set_role_status;
@@ -242,6 +244,24 @@ pub fn run_deep_inspect_with_config(
                 &caps.vol,
                 &rel_path,
                 VolatilityPlugin::Bash,
+                &evidence_root,
+                limits,
+            )?;
+            (out.stdout, out.stdout_truncated)
+        }
+        "strings" => {
+            let out = run_binary_tool(&caps.strings, &["-n", "6"], &rel_path, &evidence_root, limits)?;
+            (out.stdout, out.stdout_truncated)
+        }
+        "objdump" => {
+            let out = run_binary_tool(&caps.objdump, &["-d"], &rel_path, &evidence_root, limits)?;
+            (out.stdout, out.stdout_truncated)
+        }
+        "r2ghidra" => {
+            let out = run_binary_tool(
+                &caps.r2,
+                &["-q", "-c", "aaa; pdg @ main"],
+                &rel_path,
                 &evidence_root,
                 limits,
             )?;
