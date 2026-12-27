@@ -11,6 +11,18 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
   - **MCP Server (`vigil mcp-server`):** Stdio JSON-RPC 2.0 server for Antigravity, Claude Desktop, Claude Code, Cursor, or VS Code. Includes `install_tool` (status check when omitted/`"status"`, or single allowlisted tool install).
   - **Terminal Shell (`vigil`):** Interactive slash-command shell (`/` with `@` path autocomplete), single-model or parallel role routing via `config.toml`, local auto-decoders (Base64/Base32/Hex), evidence-first selective binary inspection (`file` by default; `binwalk`/`objdump`/`r2` on request), `/capabilities`, `/install-tool <tool|pkg|git_url>`, and in-memory `/web`.
 
+## Supported Evidence & Integration Status
+| Category | File Types / Artifacts | Status |
+|---|---|---|
+| **Archives & Folders** | `.tar`, `.tar.gz`, `.tgz`, UAC collections, directories | Integrated (SHA-256 + safe extract) |
+| **Logs & OS Persistence** | `auth.log`, `syslog`, `access.log`, `cron`, `systemd`, `authorized_keys`, `ld.so.preload`, `passwd`, `.env` | Integrated (native Rust + redaction) |
+| **Scripts & Webshells** | `.php`, `.sh`, `.py`, `.pl`, `.js`, HTML/text | Integrated (native + `yara` + Base64/Base32/Hex decoders) |
+| **Binaries & Firmware** | ELF, PE (`.exe`/`.dll`), raw `.bin`/firmware | Integrated (`strings`, `objdump`, `r2`, `binwalk`, read-only Python fallback) |
+| **Disk & RAM Dumps** | `.img`, `.dd`, `.raw`, `.mem`, `.vmem`, `.dmp` | Integrated (`fls`/`icat`, `vol` / Volatility 3) |
+| **Documents & Images** | `.pdf`, `.png`, `.jpg`, `.jpeg`, `.gif` | Integrated (`pdftotext`, `tesseract` OCR + trailing payload detection) |
+| **Network Captures** | `.pcap`, `.pcapng`, `.cap` | Partial — magic bytes + strings only (`tshark` wrapper not yet integrated) |
+| **Databases** | `.db`, `.sqlite`, `.sqlite3` | Partial — magic bytes + strings / Python `sqlite3` fallback (`sqlite3` CLI wrapper not yet integrated) |
+
 ## Architecture
 
 [![Architecture diagram of lhahah131/vigil](https://gitdiagram.com/lhahah131/vigil/diagram.png)](https://gitdiagram.com/lhahah131/vigil?utm_source=readme&utm_medium=picture)
