@@ -2,6 +2,17 @@
 
 Cross-OS setup and troubleshooting for `vigil` (`vps-forensic-mcp`).
 
+## Choose Your Installation Path
+| Mode | What You Need | Needs `config.toml` / LLM API Key? |
+|---|---|---|
+| **TUI Standalone (`vigil`)** | Binary `vigil` (`cargo install --path .`) | **Yes** |
+| **MCP + Skill** *(Antigravity / Copilot / Claude / Cursor)* | Binary `vigil` (runs `vigil mcp-server`) + MCP config + `skills/vigil-forensics/` | **No** (uses your AI client's model) |
+| **Docker (All-in-One)** | `docker build -t vigil-forensics .` | Only for TUI |
+
+> **Note:** The Skill alone (`skills/vigil-forensics/`) is not standalone — it calls tools from `vigil mcp-server`.
+
+---
+
 ## 1. Linux / WSL (Debian / Ubuntu) — Recommended
 
 ### Build & Install

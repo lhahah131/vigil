@@ -12,9 +12,7 @@ pub(super) fn handle_prompt<W: Write>(
     prompt: &str,
     out: &mut W,
 ) -> io::Result<()> {
-    if session.active_case.is_none() {
-        auto_attach_case_from_prompt(session, prompt, out)?;
-    }
+    auto_attach_case_from_prompt(session, prompt, out)?;
     if session.orchestrator_enabled && session.config.orchestrator.manager_model.is_some() {
         return run_orchestrated_prompt(session, prompt, out);
     }
@@ -190,7 +188,15 @@ pub(super) fn handle_prompt<W: Write>(
                 }
             }
 
-            if !pending_tools.is_empty() {
+            let mut last_reply = res.reply;
+            for _round in 0..3 {
+                super::evidence_inspector::collect_recommended_tools_from_reply(
+                    &last_reply,
+                    &mut pending_tools,
+                );
+                if pending_tools.is_empty() {
+                    break;
+                }
                 let mut allow_all = session.allow_all;
                 let installed =
                     super::orchestrator::resolve_pending_tools(&pending_tools, &mut allow_all);
@@ -198,76 +204,143 @@ pub(super) fn handle_prompt<W: Write>(
                 if allow_all {
                     session.mode = ExecutionMode::Auto;
                 }
-                if installed && let Some(case) = session.active_case.as_ref() {
-                    let (new_preview, _, _) =
-                        super::orchestrator::read_case_evidence_preview_for_prompt(
-                            session.vault.root(),
-                            case,
-                            prompt,
-                            16,
-                            16_384,
-                        );
-                    if let Some(text) = new_preview {
-                        let retry_prompt = format!(
-                            "{prompt}\n\nUpdated evidence after installing missing tools ({source_display}):\n{}",
-                            super::orchestrator::wrap_untrusted_evidence(&text)
-                        );
-                        match super::orchestrator::run_with_spinner(
-                            "think",
-                            &format!("re-analyzing with extracted text via '{}'...", model.name),
-                            out,
-                            || {
-                                chat_with_fallback(
-                                    &model,
-                                    &all_models,
-                                    &system_prompt,
-                                    &retry_prompt,
-                                    timeout,
-                                    &mut io::sink(),
-                                )
-                            },
-                        )? {
-                            Ok((retry_model, retry_res)) => {
-                                session.session_tokens = session
-                                    .session_tokens
-                                    .saturating_add(retry_res.total_tokens);
-                                super::orchestrator::log_step_done(
-                                    out,
-                                    "think",
-                                    true,
-                                    &format!(
-                                        "follow-up done via '{}' (+{} tokens)",
-                                        retry_model.name, retry_res.total_tokens
-                                    ),
-                                )?;
-                                writeln!(out, "\n{}\n", retry_res.reply.trim())?;
-                                writeln!(
-                                    out,
-                                    "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
-                                    retry_res.total_tokens,
-                                    retry_model.name,
-                                    retry_res.prompt_tokens,
-                                    retry_res.completion_tokens
-                                )?;
-                            }
-                            Err(err) => {
-                                super::orchestrator::log_step_done(
-                                    out,
-                                    "think",
-                                    false,
-                                    &format!("follow-up LLM error: {err}"),
-                                )?;
-                            }
-                        }
-                    } else {
+                pending_tools.clear();
+                if !installed {
+                    break;
+                }
+                let Some(case) = session.active_case.as_ref() else {
+                    break;
+                };
+                let (new_preview, extra_pending, _) =
+                    super::orchestrator::read_case_evidence_preview_for_prompt(
+                        session.vault.root(),
+                        case,
+                        prompt,
+                        16,
+                        16_384,
+                    );
+                pending_tools = extra_pending;
+                let Some(text) = new_preview else {
+                    super::orchestrator::log_step_done(
+                        out,
+                        "sys",
+                        false,
+                        "no readable evidence preview found after installing tool",
+                    )?;
+                    break;
+                };
+                let updated_status =
+                    crate::tools::capability::CapabilitiesReport::detect(&session.config)
+                        .format_status_summary();
+                let retry_prompt = format!(
+                    "{prompt}\n\n{updated_status}\nIf still stuck and another catalog tool is [MISSING], emit NEED_TOOL: <tool>.\n\nUpdated evidence after installing missing tools ({source_display}):\n{}",
+                    super::orchestrator::wrap_untrusted_evidence(&text)
+                );
+                match super::orchestrator::run_with_spinner(
+                    "think",
+                    &format!("re-analyzing with extracted text via '{}'...", model.name),
+                    out,
+                    || {
+                        chat_with_fallback(
+                            &model,
+                            &all_models,
+                            &system_prompt,
+                            &retry_prompt,
+                            timeout,
+                            &mut io::sink(),
+                        )
+                    },
+                )? {
+                    Ok((retry_model, retry_res)) => {
+                        session.session_tokens = session
+                            .session_tokens
+                            .saturating_add(retry_res.total_tokens);
                         super::orchestrator::log_step_done(
                             out,
-                            "sys",
-                            false,
-                            "no readable evidence preview found after installing tool",
+                            "think",
+                            true,
+                            &format!(
+                                "follow-up done via '{}' (+{} tokens)",
+                                retry_model.name, retry_res.total_tokens
+                            ),
                         )?;
+                        writeln!(out, "\n{}\n", retry_res.reply.trim())?;
+                        writeln!(
+                            out,
+                            "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
+                            retry_res.total_tokens,
+                            retry_model.name,
+                            retry_res.prompt_tokens,
+                            retry_res.completion_tokens
+                        )?;
+                        last_reply = retry_res.reply;
+                    }
+                    Err(err) => {
+                        super::orchestrator::log_step_done(
+                            out,
+                            "think",
+                            false,
+                            &format!("follow-up LLM error: {err}"),
+                        )?;
+                        break;
                     }
                 }
+            }
+            let mut script_ctx = last_reply.clone();
+            for _sround in 0..3 {
+                let Some(script) =
+                    super::evidence_inspector::extract_python_script_from_reply(&script_ctx)
+                else {
+                    break;
+                };
+                let Some(script_out) =
+                    super::evidence_inspector::run_operator_approved_script(&script, 16_384, out)
+                else {
+                    break;
+                };
+                let verify_prompt = format!(
+                    "{prompt}\n\nPrevious analysis:\n{}\n\nOutput from operator-approved read-only Python script:\n{}",
+                    script_ctx.trim(),
+                    super::orchestrator::wrap_untrusted_evidence(&script_out)
+                );
+                let Ok(Ok((v_model, v_res))) = super::orchestrator::run_with_spinner(
+                    "think",
+                    &format!("verifying script output via '{}'...", model.name),
+                    out,
+                    || {
+                        chat_with_fallback(
+                            &model,
+                            &all_models,
+                            &system_prompt,
+                            &verify_prompt,
+                            timeout,
+                            &mut io::sink(),
+                        )
+                    },
+                ) else {
+                    break;
+                };
+                session.session_tokens =
+                    session.session_tokens.saturating_add(v_res.total_tokens);
+                super::orchestrator::log_step_done(
+                    out,
+                    "think",
+                    true,
+                    &format!(
+                        "script verified via '{}' (+{} tokens)",
+                        v_model.name, v_res.total_tokens
+                    ),
+                )?;
+                writeln!(out, "\n{}\n", v_res.reply.trim())?;
+                writeln!(
+                    out,
+                    "  \x1b[90m+{} tokens via '{}' (in: {}, out: {})\x1b[0m",
+                    v_res.total_tokens,
+                    v_model.name,
+                    v_res.prompt_tokens,
+                    v_res.completion_tokens
+                )?;
+                script_ctx = v_res.reply;
             }
         }
         Err(err) => {

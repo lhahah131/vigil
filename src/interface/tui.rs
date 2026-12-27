@@ -31,13 +31,25 @@ impl ShellSession {
             .map(|c| c.execution_mode)
             .unwrap_or(config.orchestrator.default_mode);
         let allow_all = matches!(mode, ExecutionMode::Auto);
+        let active_model_index = config
+            .orchestrator
+            .manager_model
+            .as_deref()
+            .and_then(|name| {
+                config
+                    .orchestrator
+                    .models
+                    .iter()
+                    .position(|m| m.name == name && m.enabled)
+            })
+            .unwrap_or(0);
         Self {
             config,
             vault,
             active_case,
             mode,
             allow_all,
-            active_model_index: 0,
+            active_model_index,
             orchestrator_enabled: false,
             session_tokens: 0,
             active_prompt: None,
@@ -157,6 +169,10 @@ pub fn run_interactive_shell(
             continue;
         }
         if history.last().map(String::as_str) != Some(trimmed) {
+            const MAX_HISTORY_ENTRIES: usize = 500;
+            if history.len() >= MAX_HISTORY_ENTRIES {
+                history.remove(0);
+            }
             history.push(trimmed.to_string());
         }
 
@@ -170,14 +186,28 @@ pub fn run_interactive_shell(
                 break;
             }
             if !remaining.is_empty() {
-                tui_chat::handle_prompt(&mut session, &remaining, &mut stdout)?;
+                let prompt_text = remaining
+                    .strip_prefix("/init-case")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&remaining);
+                tui_chat::handle_prompt(&mut session, prompt_text, &mut stdout)?;
             }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("/init-case")
+            .map(str::trim)
+            .filter(|args| {
+                detect_existing_path(args).is_some()
+                    && parse_init_case_arguments(args).is_none_or(|(_, p)| !p.exists())
+            })
+        {
+            tui_chat::handle_prompt(&mut session, rest, &mut stdout)?;
         } else if trimmed.starts_with('/') {
             if !tui_commands::handle_slash_command(&mut session, trimmed, &mut stdout)? {
                 break;
             }
         } else if let Some((prefix, slash_cmd)) = split_inline_slash_command(trimmed) {
-            if !prefix.is_empty() && session.active_case.is_none() {
+            if !prefix.is_empty() {
                 auto_attach_case_from_prompt(&mut session, prefix, &mut stdout)?;
             }
             if slash_cmd.starts_with("/init-case") && session.active_case.is_some() {
@@ -294,6 +324,13 @@ pub(super) fn auto_attach_case_from_prompt<W: Write>(
     let Some(path) = detect_existing_path(prompt) else {
         return Ok(());
     };
+    if session.active_case.as_ref().is_some_and(|c| {
+        c.evidence_manifest
+            .iter()
+            .any(|e| e.source_path == path)
+    }) {
+        return Ok(());
+    }
     let stem = path
         .file_stem()
         .or_else(|| path.file_name())

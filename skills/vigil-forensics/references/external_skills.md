@@ -11,7 +11,6 @@ Lightweight index of external skill repositories for Linux VPS DFIR, code auditi
 | `https://github.com/trailofbits/skills-curated.git` | Security code review & static analysis patterns | `code_surgeon` (`deep_dive` payload/script audit) |
 | `https://github.com/TerminalSkills/skills.git` | Terminal & Linux CLI operational workflows | `os_surgeon` + `log_surgeon` |
 | `https://github.com/agent-skills-hub/agent-skills-hub.git` | General agent skill catalog | `manager` (on-demand lookup) |
-| `https://github.com/morluto/rea.git` | Reverse engineering & malware/ransomware binary analysis (hand-off companion) | `code_surgeon` (`deep_dive` binary hand-off) |
 
 ## Usage Rules
 - Always keep `vigil` **read-only** against evidence; use Red Team / BugHunter patterns strictly for **detection and hypothesis verification**, never for live exploitation.

@@ -11,9 +11,20 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
   - **MCP Server (`vigil mcp-server`):** Stdio JSON-RPC 2.0 server for Antigravity, Claude Desktop, Claude Code, Cursor, or VS Code. Includes `install_tool` (status check when omitted/`"status"`, or single allowlisted tool install).
   - **Terminal Shell (`vigil`):** Interactive slash-command shell (`/` with `@` path autocomplete), single-model or parallel role routing via `config.toml`, local auto-decoders (Base64/Base32/Hex), evidence-first selective binary inspection (`file` by default; `binwalk`/`objdump`/`r2` on request), `/capabilities`, `/install-tool <tool|pkg|git_url>`, and in-memory `/web`.
 
+## Architecture
+
+[![Architecture diagram of lhahah131/vigil](https://gitdiagram.com/lhahah131/vigil/diagram.png)](https://gitdiagram.com/lhahah131/vigil?utm_source=readme&utm_medium=picture)
+
 ## Quick Start
 
 > Full cross-OS setup and troubleshooting: [INSTALL.md](./INSTALL.md).
+
+### Choose Your Mode
+| Mode | What to Install | Needs `config.toml` / LLM API Key? | Best For |
+|---|---|---|---|
+| **TUI Standalone (`vigil`)** | Binary `vigil` (`cargo install --path .`) | **Yes** (Gemini / Groq / OpenRouter / Ollama) | Direct terminal DFIR shell without an IDE |
+| **MCP + Skill** *(Antigravity, Copilot, Claude, Cursor)* | Binary `vigil` (for `vigil mcp-server`) + MCP config + `skills/vigil-forensics/` | **No** (uses your AI client's model) | IDE / AI-client workflows (no need to open TUI) |
+| **Docker (All-in-One)** | `docker build -t vigil-forensics .` (+ Skill if via AI client) | Only if running TUI inside container | Zero-setup external tools (`yara`, `sleuthkit`, `volatility3`, `tesseract`, `pdftotext`) |
 
 ### 1. Build & Install
 ```bash

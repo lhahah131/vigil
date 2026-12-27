@@ -20,8 +20,8 @@ For every suspicious pattern found in `triage`, test whether an actual vulnerabi
 - Distinguish clearly between **Confirmed** (direct artifact + timestamp/IoC proof), **Suspected** (partial indicator), and **False Positive** (benign match).
 - Stop dissecting once the entry vector, execution chain, and persistence mechanisms are established or when `budget_remaining` drops to 20% of `max_calls`.
 
-## 3. Malware / Ransomware Binary Hand-Off (`rea`)
-When `vigil` locates a suspicious compiled binary, ransomware dropper, or encrypted payload that requires reverse engineering:
+## 3. Malware / Ransomware Binary Reverse Engineering
+When `vigil` locates a suspicious compiled binary, ransomware dropper, or encrypted payload that requires deeper reverse engineering:
 1. Record the artifact's **path, SHA-256, `finding_id`, and UTC timestamp** from `vigil`.
-2. Hand off the sample copy to **`rea`** (`https://github.com/morluto/rea.git`) in an isolated environment to analyze encryption routines, strings, or C2 indicators.
-3. Merge the verified findings from `rea` back into the `synthesis` report alongside `vigil`'s UTC timeline.
+2. Inspect the sample copy in an isolated environment using `strings`, `objdump`, `r2` (`radare2`), `binwalk`, or an operator-approved read-only script to analyze encryption routines, strings, or C2 indicators.
+3. Merge the verified findings back into the `synthesis` report alongside `vigil`'s UTC timeline.

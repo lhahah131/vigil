@@ -1,12 +1,16 @@
+mod binary_inspect;
 pub mod cli;
 mod decoders;
 mod evidence_inspector;
 pub mod guardrails;
 mod mcp_handlers;
 pub mod mcp_server;
+mod model_router;
 mod orchestrator;
+mod orchestrator_ui;
 mod prompt_library;
 mod raw_input;
+mod tool_installer;
 pub mod tui;
 mod tui_chat;
 mod tui_commands;

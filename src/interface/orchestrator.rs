@@ -5,15 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::agents::llm_client::{
-    LlmChatResult, chat_with_model, fetch_openrouter_free_models, ping_model,
-};
 use crate::agents::manager::{fetch_delta_findings, run_triage_for_role};
 use crate::agents::mesh::set_role_ack;
 use crate::core::case_state::{CasePhase, CaseState, Role};
-use crate::core::config::{AgentRoutingMode, AppConfig, ModelConfig};
+use crate::core::config::{AgentRoutingMode, ModelConfig};
 use crate::core::state_machine::advance_phase;
 
+pub(crate) use super::model_router::{chat_with_fallback, resolve_role_models};
+use super::model_router::{pick_working_model, role_surgeon_models};
 use super::tui::{ShellSession, confirm_action, log_agent_event};
 
 #[allow(dead_code)]
@@ -81,512 +80,13 @@ fn manager_system_prompt(prompt: Option<&str>) -> String {
     )
 }
 
-const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(crate) use super::orchestrator_ui::{log_step_done, role_tag, run_with_spinner};
+use super::orchestrator_ui::{
+    OrchestratorBoard, SPINNER_FRAMES, run_model_request_with_spinner, set_surgeon_board_state,
+    short_label,
+};
 
-pub(crate) fn role_tag(role: &str) -> (&'static str, &'static str) {
-    match role {
-        "think" => ("THINK", "\x1b[38;5;246m"),
-        "manager" => ("MGR", "\x1b[1;36m"),
-        "log_surgeon" => ("LOG", "\x1b[38;5;44m"),
-        "code_surgeon" => ("CODE", "\x1b[38;5;44m"),
-        "os_surgeon" => ("OS", "\x1b[38;5;44m"),
-        "surgeons" => ("SURG", "\x1b[38;5;44m"),
-        "fallback" => ("RETRY", "\x1b[33m"),
-        "cmd" => ("CMD", "\x1b[38;5;214m"),
-        "web" => ("WEB", "\x1b[38;5;39m"),
-        _ => ("SYS", "\x1b[90m"),
-    }
-}
 
-#[cfg(unix)]
-struct CancelKeyGuard {
-    saved_stty: Option<String>,
-    tty: Option<std::fs::File>,
-}
-
-#[cfg(unix)]
-impl CancelKeyGuard {
-    fn enter() -> Self {
-        let saved = std::process::Command::new("stty")
-            .arg("-g")
-            .stdin(std::fs::File::open("/dev/tty").ok().map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::inherit))
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-        if saved.is_some()
-            && let Ok(f) = std::fs::File::open("/dev/tty")
-        {
-            let _ = std::process::Command::new("stty")
-                .args(["-echo", "-icanon", "-isig", "min", "0", "time", "0"])
-                .stdin(std::process::Stdio::from(f))
-                .status();
-        }
-        let tty = std::fs::File::open("/dev/tty").ok();
-        Self { saved_stty: saved, tty }
-    }
-
-    fn poll_cancel(&mut self) -> bool {
-        use std::io::Read;
-        let Some(ref mut f) = self.tty else {
-            return false;
-        };
-        let mut buf = [0u8; 1];
-        matches!(f.read(&mut buf), Ok(1)) && matches!(buf[0], 0x1b | 0x03)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for CancelKeyGuard {
-    fn drop(&mut self) {
-        if let Some(ref mode) = self.saved_stty
-            && let Ok(f) = std::fs::File::open("/dev/tty")
-        {
-            let _ = std::process::Command::new("stty")
-                .arg(mode)
-                .stdin(std::process::Stdio::from(f))
-                .status();
-        }
-    }
-}
-
-pub(crate) fn run_with_spinner<T, F, W: Write>(role: &str, message: &str, out: &mut W, work: F) -> T
-where
-    F: FnOnce() -> T + Send,
-    T: Send,
-{
-    crate::agents::llm_client::reset_cancel();
-    if !io::stdout().is_terminal() {
-        return work();
-    }
-
-    let (tag, color) = role_tag(role);
-    let done = Arc::new(AtomicBool::new(false));
-    let done_flag = Arc::clone(&done);
-    let msg = message.to_string();
-
-    let result = thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            let mut idx = 0usize;
-            let mut stdout = io::stdout();
-            #[cfg(unix)]
-            let mut cancel_guard = CancelKeyGuard::enter();
-            while !done_flag.load(Ordering::Relaxed) {
-                #[cfg(unix)]
-                if cancel_guard.poll_cancel() {
-                    crate::agents::llm_client::request_cancel();
-                    let _ = write!(stdout, "\r\x1b[2K  \x1b[33m!\x1b[0m cancelling...");
-                    let _ = stdout.flush();
-                    break;
-                }
-                let frame = SPINNER_FRAMES[idx % SPINNER_FRAMES.len()];
-                let _ = write!(
-                    stdout,
-                    "\r\x1b[2K  \x1b[36m{frame}\x1b[0m {color}{tag:<5}\x1b[0m {msg} \x1b[90m(Esc/Ctrl+C stop)\x1b[0m"
-                );
-                let _ = stdout.flush();
-                idx = idx.wrapping_add(1);
-                thread::sleep(Duration::from_millis(90));
-            }
-        });
-        let value = std::panic::catch_unwind(AssertUnwindSafe(work));
-        done.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        value
-    });
-
-    let _ = write!(out, "\r\x1b[2K");
-    let _ = out.flush();
-    match result {
-        Ok(value) => value,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
-}
-
-fn run_model_request_with_spinner<T, F, W: Write>(
-    role: &str,
-    message: &str,
-    out: &mut W,
-    work: F,
-) -> io::Result<Result<T, String>>
-where
-    F: FnOnce() -> io::Result<Result<T, String>> + Send,
-    T: Send,
-{
-    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run_with_spinner(role, message, out, work)
-    })) {
-        Ok(result) => result,
-        Err(_) => Ok(Err(
-            "request worker panicked; application continued".to_string()
-        )),
-    }
-}
-
-pub(crate) fn log_step_done<W: Write>(
-    out: &mut W,
-    role: &str,
-    ok: bool,
-    message: &str,
-) -> io::Result<()> {
-    let (tag, color) = role_tag(role);
-    let mark = if ok {
-        "\x1b[32m✓\x1b[0m"
-    } else {
-        "\x1b[31m✗\x1b[0m"
-    };
-    writeln!(out, "  {mark} {color}{tag:<5}\x1b[0m {message}")
-}
-
-struct OrchestratorBoard {
-    prompt_state: String,
-    mgr_model: String,
-    mgr_state: String,
-    sur_model: String,
-    log_state: String,
-    code_state: String,
-    os_state: String,
-    drawn: bool,
-}
-
-const BOARD_LINES: usize = 15;
-
-impl OrchestratorBoard {
-    fn new(mgr_model: &str, sur_model: &str) -> Self {
-        Self {
-            prompt_state: "routing".into(),
-            mgr_model: short_label(mgr_model, 11),
-            mgr_state: "· wait".into(),
-            sur_model: short_label(sur_model, 9),
-            log_state: "· wait".into(),
-            code_state: "· wait".into(),
-            os_state: "· wait".into(),
-            drawn: false,
-        }
-    }
-
-    fn render<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.drawn {
-            write!(out, "\x1b[{BOARD_LINES}A\r\x1b[J")?;
-        }
-        let c_p = "\x1b[38;5;250m";
-        let c_m = "\x1b[38;5;39m";
-        let c_l = "\x1b[38;5;214m";
-        let c_c = "\x1b[38;5;141m";
-        let c_o = "\x1b[38;5;43m";
-        let r = "\x1b[0m";
-
-        let ps = short_label(&self.prompt_state, 8);
-        let mm = short_label(&self.mgr_model, 12);
-        let ms = short_label(&self.mgr_state, 19);
-        let sm = short_label(&self.sur_model, 9);
-        let ls = short_label(&self.log_state, 9);
-        let cs = short_label(&self.code_state, 9);
-        let os = short_label(&self.os_state, 9);
-
-        writeln!(out, "                  {c_p}╭─────────────────────────╮{r}")?;
-        writeln!(out, "                  {c_p}│ ◇ PROMPT   [{ps:<8}]   │{r}")?;
-        writeln!(out, "                  {c_p}╰────────────┬────────────╯{r}")?;
-        writeln!(out, "                               {c_m}▼{r}")?;
-        writeln!(out, "                  {c_m}╭─────────────────────────╮{r}")?;
-        writeln!(out, "                  {c_m}│ ◉ MGR  [{mm:<12}]   │{r}")?;
-        writeln!(out, "                  {c_m}│   {ms:<19}   │{r}")?;
-        writeln!(out, "                  {c_m}╰────────────┬────────────╯{r}")?;
-        writeln!(
-            out,
-            "          {c_m}╭────────────────────┼────────────────────╮{r}"
-        )?;
-        writeln!(
-            out,
-            "          {c_l}▼{r}                    {c_c}▼{r}                    {c_o}▼{r}"
-        )?;
-        writeln!(
-            out,
-            "    {c_l}╭─────────────╮{r}      {c_c}╭─────────────╮{r}      {c_o}╭─────────────╮{r}"
-        )?;
-        writeln!(
-            out,
-            "    {c_l}│ ◈ LOG       │{r}      {c_c}│ ◈ CODE      │{r}      {c_o}│ ◈ OS        │{r}"
-        )?;
-        writeln!(
-            out,
-            "    {c_l}│ [{sm:<9}] │{r}      {c_c}│ [{sm:<9}] │{r}      {c_o}│ [{sm:<9}] │{r}"
-        )?;
-        writeln!(
-            out,
-            "    {c_l}│ {ls:<11} │{r}      {c_c}│ {cs:<11} │{r}      {c_o}│ {os:<11} │{r}"
-        )?;
-        writeln!(
-            out,
-            "    {c_l}╰─────────────╯{r}      {c_c}╰─────────────╯{r}      {c_o}╰─────────────╯{r}"
-        )?;
-        out.flush()?;
-        self.drawn = true;
-        Ok(())
-    }
-}
-
-fn short_label(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let collected: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() && max > 1 {
-        let mut p: String = collected.chars().take(max - 1).collect();
-        p.push('…');
-        p
-    } else {
-        collected
-    }
-}
-
-fn set_surgeon_board_state(board: &mut OrchestratorBoard, role: &str, state: &str) {
-    match role {
-        "log_surgeon" => board.log_state = state.to_string(),
-        "code_surgeon" => board.code_state = state.to_string(),
-        "os_surgeon" => board.os_state = state.to_string(),
-        _ => {
-            board.log_state = state.to_string();
-            board.code_state = state.to_string();
-            board.os_state = state.to_string();
-        }
-    }
-}
-
-pub(crate) fn resolve_role_models(config: &AppConfig) -> Option<(&ModelConfig, &ModelConfig)> {
-    let mgr = config
-        .orchestrator
-        .models
-        .iter()
-        .find(|model| {
-            model.enabled
-                && config
-                    .orchestrator
-                    .manager_model
-                    .as_deref()
-                    .is_some_and(|name| model.name == name)
-        })
-        .or_else(|| {
-            config
-                .orchestrator
-                .models
-                .iter()
-                .find(|model| model.enabled)
-        })?;
-    let sur = config
-        .orchestrator
-        .surgeon_model
-        .as_deref()
-        .and_then(|name| {
-            config
-                .orchestrator
-                .models
-                .iter()
-                .find(|model| model.enabled && model.name == name)
-        })
-        .unwrap_or(mgr);
-    Some((mgr, sur))
-}
-
-fn role_surgeon_models(
-    config: &AppConfig,
-    fallback: &ModelConfig,
-) -> Vec<(&'static str, ModelConfig)> {
-    let enabled_models = config
-        .orchestrator
-        .models
-        .iter()
-        .filter(|model| model.enabled);
-    if config.orchestrator.routing_mode == AgentRoutingMode::Auto {
-        return enabled_models
-            .map(|model| ("surgeons", model.clone()))
-            .collect();
-    }
-
-    [
-        (
-            "log_surgeon",
-            config.orchestrator.log_surgeon_model.as_deref(),
-        ),
-        (
-            "code_surgeon",
-            config.orchestrator.code_surgeon_model.as_deref(),
-        ),
-        (
-            "os_surgeon",
-            config.orchestrator.os_surgeon_model.as_deref(),
-        ),
-    ]
-    .into_iter()
-    .map(|(role, name)| {
-        let model = name
-            .and_then(|name| {
-                config
-                    .orchestrator
-                    .models
-                    .iter()
-                    .find(|model| model.enabled && model.name == name)
-            })
-            .or_else(|| {
-                config
-                    .orchestrator
-                    .surgeon_model
-                    .as_deref()
-                    .and_then(|name| {
-                        config
-                            .orchestrator
-                            .models
-                            .iter()
-                            .find(|model| model.enabled && model.name == name)
-                    })
-            })
-            .unwrap_or(fallback);
-        (role, model.clone())
-    })
-    .collect()
-}
-
-fn pick_working_model<W: Write>(
-    primary: &ModelConfig,
-    all_models: &[ModelConfig],
-    timeout: u64,
-    out: &mut W,
-) -> io::Result<Result<ModelConfig, String>> {
-    if !primary.enabled {
-        return Ok(Err(format!("{} is disabled", primary.name)));
-    }
-    match ping_model(primary, timeout.min(30)) {
-        Ok(_) => Ok(Ok(primary.clone())),
-        Err(first_err) => {
-            log_agent_event(
-                out,
-                "fallback",
-                &format!("'{}' unavailable, trying backup models...", primary.name),
-            )?;
-            let mut last_err = format!("{}: {first_err}", primary.name);
-            for cand in all_models {
-                if !cand.enabled || cand.name == primary.name {
-                    continue;
-                }
-                match ping_model(cand, timeout.min(30)) {
-                    Ok(_) => {
-                        log_agent_event(out, "fallback", &format!("switched to '{}'", cand.name))?;
-                        return Ok(Ok(cand.clone()));
-                    }
-                    Err(err) => {
-                        last_err = format!("{}; {}: {err}", last_err, cand.name);
-                    }
-                }
-            }
-            Ok(Err(last_err))
-        }
-    }
-}
-
-fn is_openrouter_model(model: &ModelConfig) -> bool {
-    model
-        .endpoint
-        .as_deref()
-        .map(|ep| ep.to_ascii_lowercase().contains("openrouter.ai"))
-        .unwrap_or(false)
-}
-
-pub(crate) fn chat_with_fallback<W: Write>(
-    primary: &ModelConfig,
-    all_models: &[ModelConfig],
-    system_prompt: &str,
-    user_prompt: &str,
-    timeout: u64,
-    out: &mut W,
-) -> io::Result<Result<(ModelConfig, LlmChatResult), String>> {
-    if !primary.enabled {
-        return Ok(Err(format!("{} is disabled", primary.name)));
-    }
-    let primary_timeout = timeout.min(60);
-    let fallback_timeout = timeout.min(30);
-    match chat_with_model(primary, system_prompt, user_prompt, primary_timeout) {
-        Ok(res) => Ok(Ok((primary.clone(), res))),
-        Err(first_err) => {
-            log_agent_event(
-                out,
-                "fallback",
-                &format!("'{}' failed, trying backup models...", primary.name),
-            )?;
-            let mut last_err = format!("{}: {first_err}", primary.name);
-            let mut openrouter_rotated = false;
-            let mut tried_openrouter_ids = Vec::new();
-            if is_openrouter_model(primary) {
-                tried_openrouter_ids.push(primary.model.clone());
-                if let Some((used, res)) = try_openrouter_free_rotation(
-                    primary,
-                    &mut tried_openrouter_ids,
-                    system_prompt,
-                    user_prompt,
-                    fallback_timeout,
-                    out,
-                )? {
-                    return Ok(Ok((used, res)));
-                }
-                openrouter_rotated = true;
-            }
-
-            for cand in all_models {
-                if !cand.enabled || cand.name == primary.name {
-                    continue;
-                }
-                match chat_with_model(cand, system_prompt, user_prompt, fallback_timeout) {
-                    Ok(res) => {
-                        log_agent_event(out, "fallback", &format!("switched to '{}'", cand.name))?;
-                        return Ok(Ok((cand.clone(), res)));
-                    }
-                    Err(err) => {
-                        last_err = format!("{}; {}: {err}", last_err, cand.name);
-                        if is_openrouter_model(cand) && !openrouter_rotated {
-                            tried_openrouter_ids.push(cand.model.clone());
-                            if let Some((used, res)) = try_openrouter_free_rotation(
-                                cand,
-                                &mut tried_openrouter_ids,
-                                system_prompt,
-                                user_prompt,
-                                fallback_timeout,
-                                out,
-                            )? {
-                                return Ok(Ok((used, res)));
-                            }
-                            openrouter_rotated = true;
-                        }
-                    }
-                }
-            }
-            Ok(Err(last_err))
-        }
-    }
-}
-
-fn try_openrouter_free_rotation<W: Write>(
-    base: &ModelConfig,
-    tried_ids: &mut Vec<String>,
-    system_prompt: &str,
-    user_prompt: &str,
-    per_model_timeout: u64,
-    out: &mut W,
-) -> io::Result<Option<(ModelConfig, LlmChatResult)>> {
-    let Ok(free_list) = fetch_openrouter_free_models(15) else {
-        return Ok(None);
-    };
-    for model_id in free_list {
-        if tried_ids.contains(&model_id) {
-            continue;
-        }
-        tried_ids.push(model_id.clone());
-        let mut alt = base.clone();
-        alt.model = model_id.clone();
-        alt.name = format!("{} ({})", base.name, model_id);
-        if let Ok(res) = chat_with_model(&alt, system_prompt, user_prompt, per_model_timeout) {
-            log_agent_event(out, "fallback", &format!("auto-rotated to '{model_id}'"))?;
-            return Ok(Some((alt, res)));
-        }
-    }
-    Ok(None)
-}
 
 pub(crate) fn run_orchestrated_prompt<W: Write>(
     session: &mut ShellSession,
@@ -668,6 +168,7 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
     if session.active_case.is_some()
         && confirm_action(session, "orchestrated_triage", "manager", out)?
     {
+        board.drawn = false;
         board.log_state = "⠋ scan".into();
         board.code_state = "⠋ scan".into();
         board.os_state = "⠋ scan".into();
@@ -675,6 +176,7 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
         let (ctx, pending) = collect_case_triage_summary(session, prompt, out)?;
         triage_context = ctx;
         pending_tools = pending;
+        board.drawn = false;
         board.log_state = "✓ done".into();
         board.code_state = "✓ done".into();
         board.os_state = "✓ done".into();
@@ -699,7 +201,45 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
     let mut surgeon_failures = Vec::new();
     let mut seen_fingerprints: std::collections::HashMap<String, (String, usize)> =
         std::collections::HashMap::new();
+    let all_done = Arc::new(AtomicBool::new(false));
+    let count_role = |r: &str| surgeon_assignments.iter().filter(|(role, _)| *role == r).count();
+    let log_rem = Arc::new(std::sync::atomic::AtomicUsize::new(count_role("log_surgeon")));
+    let code_rem = Arc::new(std::sync::atomic::AtomicUsize::new(count_role("code_surgeon")));
+    let os_rem = Arc::new(std::sync::atomic::AtomicUsize::new(count_role("os_surgeon")));
+    let log_ok = Arc::new(AtomicBool::new(false));
+    let code_ok = Arc::new(AtomicBool::new(false));
+    let os_ok = Arc::new(AtomicBool::new(false));
     let parallel_results: Vec<_> = std::thread::scope(|scope| {
+        let ticker = if io::stdout().is_terminal() {
+            let mut anim_board = board.clone();
+            let done_flag = Arc::clone(&all_done);
+            let (lr, cr, or_) = (Arc::clone(&log_rem), Arc::clone(&code_rem), Arc::clone(&os_rem));
+            let (lo, co, oo) = (Arc::clone(&log_ok), Arc::clone(&code_ok), Arc::clone(&os_ok));
+            Some(scope.spawn(move || {
+                let mut idx = 1usize;
+                let mut stdout = io::stdout();
+                while !done_flag.load(Ordering::Relaxed) {
+                    let frame = SPINNER_FRAMES[idx % SPINNER_FRAMES.len()];
+                    let label = |rem: usize, any_ok: bool| {
+                        if rem > 0 {
+                            format!("{frame} analyze")
+                        } else if any_ok {
+                            "✓ done".to_string()
+                        } else {
+                            "✗ err".to_string()
+                        }
+                    };
+                    anim_board.log_state = label(lr.load(Ordering::Relaxed), lo.load(Ordering::Relaxed));
+                    anim_board.code_state = label(cr.load(Ordering::Relaxed), co.load(Ordering::Relaxed));
+                    anim_board.os_state = label(or_.load(Ordering::Relaxed), oo.load(Ordering::Relaxed));
+                    let _ = anim_board.render(&mut stdout);
+                    idx = idx.wrapping_add(1);
+                    thread::sleep(Duration::from_millis(120));
+                }
+            }))
+        } else {
+            None
+        };
         let handles: Vec<_> = surgeon_assignments
             .iter()
             .map(|(role, assigned_model)| {
@@ -708,6 +248,11 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
                 let surgeon_sys = role_surgeon_system_prompt(role, active_prompt.as_deref());
                 let all_models_ref = &all_models;
                 let surgeon_user_ref = &surgeon_user;
+                let (rem_flag, ok_flag) = match role {
+                    "log_surgeon" => (Arc::clone(&log_rem), Arc::clone(&log_ok)),
+                    "code_surgeon" => (Arc::clone(&code_rem), Arc::clone(&code_ok)),
+                    _ => (Arc::clone(&os_rem), Arc::clone(&os_ok)),
+                };
                 scope.spawn(move || {
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                         chat_with_fallback(
@@ -721,14 +266,23 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
                     }))
                     .unwrap_or_else(|_| Err(io::Error::other("surgeon worker panicked")))
                     .and_then(|res| res.map_err(io::Error::other));
+                    if outcome.is_ok() {
+                        ok_flag.store(true, Ordering::Relaxed);
+                    }
+                    rem_flag.fetch_sub(1, Ordering::Relaxed);
                     (role, assigned_model, outcome)
                 })
             })
             .collect();
-        handles
+        let results: Vec<_> = handles
             .into_iter()
             .map(|h| h.join().expect("surgeon thread join"))
-            .collect()
+            .collect();
+        all_done.store(true, Ordering::Relaxed);
+        if let Some(t) = ticker {
+            let _ = t.join();
+        }
+        results
     });
 
     for (role, assigned_model, response) in parallel_results {
@@ -843,68 +397,137 @@ pub(crate) fn run_orchestrated_prompt<W: Write>(
                     )?;
                 }
             }
-            if !pending_tools.is_empty() {
+            let mut last_reply = res.reply;
+            for _round in 0..3 {
+                super::evidence_inspector::collect_recommended_tools_from_reply(
+                    &last_reply,
+                    &mut pending_tools,
+                );
+                if pending_tools.is_empty() {
+                    break;
+                }
                 let mut allow_all = session.allow_all;
                 let installed = resolve_pending_tools(&pending_tools, &mut allow_all);
                 session.allow_all = allow_all;
                 if allow_all {
                     session.mode = crate::core::case_state::ExecutionMode::Auto;
                 }
-                if installed {
-                    let (updated_ctx, _) =
-                        collect_case_triage_summary(session, prompt, &mut io::sink())?;
-                    let retry_user = format!(
-                        "Operator prompt: {prompt}\n\nUpdated evidence after installing missing tools:\n{}",
-                        wrap_untrusted_evidence(&updated_ctx)
-                    );
-                    let retry_response = run_model_request_with_spinner(
-                        "manager",
-                        &format!("follow-up via '{}'...", mgr_model.name),
-                        out,
-                        || {
-                            chat_with_fallback(
-                                &mgr_model,
-                                &all_models,
-                                &mgr_sys,
-                                &retry_user,
-                                timeout,
-                                &mut io::sink(),
-                            )
-                        },
-                    )?;
-                    match retry_response {
-                        Ok((retry_mgr, retry_res)) => {
-                            session.session_tokens = session
-                                .session_tokens
-                                .saturating_add(retry_res.total_tokens);
-                            log_step_done(
-                                out,
-                                "manager",
-                                true,
-                                &format!(
-                                    "follow-up done via '{}' (+{} tokens)",
-                                    retry_mgr.name, retry_res.total_tokens
-                                ),
-                            )?;
-                            writeln!(out, "\n{}\n", retry_res.reply.trim())?;
-                            writeln!(
-                                out,
-                                "  \x1b[90m+{} manager tokens (in: {}, out: {})\x1b[0m",
-                                retry_res.total_tokens,
-                                retry_res.prompt_tokens,
-                                retry_res.completion_tokens
-                            )?;
-                        }
-                        Err(err) => {
-                            log_step_done(
-                                out,
-                                "manager",
-                                false,
-                                &format!("follow-up LLM error: {err}"),
-                            )?;
-                        }
+                pending_tools.clear();
+                if !installed {
+                    break;
+                }
+                let updated_status =
+                    crate::tools::capability::CapabilitiesReport::detect(&session.config)
+                        .format_status_summary();
+                let (updated_ctx, extra_pending) =
+                    collect_case_triage_summary(session, prompt, &mut io::sink())?;
+                pending_tools = extra_pending;
+                let retry_user = format!(
+                    "Operator prompt: {prompt}\n\n{updated_status}\nIf still stuck and another catalog tool is [MISSING], emit NEED_TOOL: <tool>.\n\nUpdated evidence after installing missing tools:\n{}",
+                    wrap_untrusted_evidence(&updated_ctx)
+                );
+                let retry_response = run_model_request_with_spinner(
+                    "manager",
+                    &format!("follow-up via '{}'...", mgr_model.name),
+                    out,
+                    || {
+                        chat_with_fallback(
+                            &mgr_model,
+                            &all_models,
+                            &mgr_sys,
+                            &retry_user,
+                            timeout,
+                            &mut io::sink(),
+                        )
+                    },
+                )?;
+                match retry_response {
+                    Ok((retry_mgr, retry_res)) => {
+                        session.session_tokens = session
+                            .session_tokens
+                            .saturating_add(retry_res.total_tokens);
+                        log_step_done(
+                            out,
+                            "manager",
+                            true,
+                            &format!(
+                                "follow-up done via '{}' (+{} tokens)",
+                                retry_mgr.name, retry_res.total_tokens
+                            ),
+                        )?;
+                        writeln!(out, "\n{}\n", retry_res.reply.trim())?;
+                        writeln!(
+                            out,
+                            "  \x1b[90m+{} manager tokens (in: {}, out: {})\x1b[0m",
+                            retry_res.total_tokens,
+                            retry_res.prompt_tokens,
+                            retry_res.completion_tokens
+                        )?;
+                        last_reply = retry_res.reply;
+                    }
+                    Err(err) => {
+                        log_step_done(
+                            out,
+                            "manager",
+                            false,
+                            &format!("follow-up LLM error: {err}"),
+                        )?;
+                        break;
                     }
                 }
+            }
+            let mut script_ctx = last_reply.clone();
+            for _sround in 0..3 {
+                let Some(script) =
+                    super::evidence_inspector::extract_python_script_from_reply(&script_ctx)
+                else {
+                    break;
+                };
+                let Some(script_out) =
+                    super::evidence_inspector::run_operator_approved_script(&script, 16_384, out)
+                else {
+                    break;
+                };
+                let verify_user = format!(
+                    "Operator prompt: {prompt}\n\nPrevious synthesis:\n{}\n\nOutput from operator-approved read-only Python script:\n{}",
+                    script_ctx.trim(),
+                    wrap_untrusted_evidence(&script_out)
+                );
+                let Ok(Ok((v_mgr, v_res))) = run_model_request_with_spinner(
+                    "manager",
+                    &format!("verifying script output via '{}'...", mgr_model.name),
+                    out,
+                    || {
+                        chat_with_fallback(
+                            &mgr_model,
+                            &all_models,
+                            &mgr_sys,
+                            &verify_user,
+                            timeout,
+                            &mut io::sink(),
+                        )
+                    },
+                ) else {
+                    break;
+                };
+                session.session_tokens =
+                    session.session_tokens.saturating_add(v_res.total_tokens);
+                log_step_done(
+                    out,
+                    "manager",
+                    true,
+                    &format!(
+                        "script verified via '{}' (+{} tokens)",
+                        v_mgr.name, v_res.total_tokens
+                    ),
+                )?;
+                writeln!(out, "\n{}\n", v_res.reply.trim())?;
+                writeln!(
+                    out,
+                    "  \x1b[90m+{} manager tokens (in: {}, out: {})\x1b[0m",
+                    v_res.total_tokens, v_res.prompt_tokens, v_res.completion_tokens
+                )?;
+                script_ctx = v_res.reply;
             }
         }
         Err(err) => {
@@ -1130,7 +753,7 @@ pub(crate) fn format_findings_brief(case: &CaseState) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::config::ModelProvider;
+    use crate::core::config::{AppConfig, ModelProvider};
 
     use super::*;
 

@@ -22,7 +22,9 @@ pub(super) fn handle_model_command<W: Write>(
             {
                 session.active_model_index = idx;
                 session.orchestrator_enabled = false;
-                writeln!(out, "  \x1b[90m└\x1b[0m switched to '{name}' (single mode)")?;
+                session.config.orchestrator.manager_model = Some(name.to_string());
+                save_config_quietly(&session.config);
+                writeln!(out, "  \x1b[90m└\x1b[0m switched to '{name}' (single mode, saved)")?;
             } else {
                 writeln!(
                     out,
@@ -133,11 +135,7 @@ fn handle_model_panel<W: Write>(session: &mut ShellSession, out: &mut W) -> io::
                 .name
                 .clone(),
         );
-        if updated.orchestrator_mode {
-            session.orchestrator_enabled = true;
-        } else {
-            session.orchestrator_enabled = false;
-        }
+        session.orchestrator_enabled = updated.orchestrator_mode;
         save_config_quietly(&session.config);
         writeln!(
             out,

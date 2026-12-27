@@ -211,10 +211,23 @@ pub(super) fn handle_slash_command<W: Write>(
         }
         "/install-tool" => {
             let Some(target) = parts.get(1).copied() else {
-                writeln!(
-                    out,
-                    "  \x1b[33musage:\x1b[0m /install-tool <tool|pkg|https://git-url> (run /capabilities for status)"
-                )?;
+                let caps = CapabilitiesReport::detect(&session.config);
+                let missing: Vec<_> = crate::tools::capability::TOOL_CATALOG
+                    .iter()
+                    .filter(|e| !caps.capability_for(e.bin).is_some_and(|c| c.is_available()))
+                    .collect();
+                if missing.is_empty() {
+                    writeln!(out, "  All catalog tools are already available in PATH.")?;
+                } else {
+                    writeln!(out, "Missing tools (not in PATH):")?;
+                    for e in missing {
+                        writeln!(out, "  [MISSING] {} — {}", e.bin, e.purpose)?;
+                    }
+                    writeln!(
+                        out,
+                        "  \x1b[33mnext:\x1b[0m /install-tool <tool|pkg|https://git-url>"
+                    )?;
+                }
                 return Ok(true);
             };
             if target.eq_ignore_ascii_case("status") || target == "--status" {
