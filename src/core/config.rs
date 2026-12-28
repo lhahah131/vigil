@@ -46,6 +46,10 @@ pub struct ToolPaths {
     pub fls: Option<PathBuf>,
     #[serde(deserialize_with = "empty_path_as_none")]
     pub vol: Option<PathBuf>,
+    #[serde(deserialize_with = "empty_path_as_none")]
+    pub tshark: Option<PathBuf>,
+    #[serde(deserialize_with = "empty_path_as_none")]
+    pub sqlite3: Option<PathBuf>,
 }
 
 impl Default for ToolPaths {
@@ -54,6 +58,8 @@ impl Default for ToolPaths {
             yara: None,
             fls: None,
             vol: None,
+            tshark: None,
+            sqlite3: None,
         }
     }
 }

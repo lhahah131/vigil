@@ -5,7 +5,7 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
 ## Features
 - **Safe Evidence Handling:** SHA-256 Chain of Custody, read-only source archives, anti Zip-Slip/symlink extraction (including `./`-prefixed tar entries), and workspace jail.
 - **Native Rust Scanners:** Logs (`var/log/*`), suspicious code/webshells (`var/www`, `tmp`, `dev/shm`, `opt`), OS persistence (`cron`, `systemd`, `authorized_keys`, `ld.so.preload`, UID `0`), and atomic UTC timeline export (`json` / `csv`).
-- **External Tool Adapters (`deep_inspect` & TUI):** Optional wrappers for the flat 10-tool catalog (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`). Missing tools are explicitly reported as `[MISSING]` / `unavailable` and never treated as clean results.
+- **External Tool Adapters (`deep_inspect` & TUI):** Optional wrappers for the flat 12-tool catalog (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`, `tshark`, `sqlite3`). Missing tools are explicitly reported as `[MISSING]` / `unavailable` and never treated as clean results.
 - **State Machine & Guardrails:** Enforces sequential phases (`init` → `triage` → `deep_dive` → `synthesis`), role separation (`manager`, `log_surgeon`, `code_surgeon`, `os_surgeon`), tool budgets, secret redaction (`<REDACTED>`), and delta tracking (`seen_by_manager`).
 - **Two Modes:**
   - **MCP Server (`vigil mcp-server`):** Stdio JSON-RPC 2.0 server for Antigravity, Claude Desktop, Claude Code, Cursor, or VS Code. Includes `install_tool` (status check when omitted/`"status"`, or single allowlisted tool install).
@@ -20,8 +20,8 @@ Post-incident **DFIR** tool written in Rust for read-only triage and analysis of
 | **Binaries & Firmware** | ELF, PE (`.exe`/`.dll`), raw `.bin`/firmware | Integrated (`strings`, `objdump`, `r2`, `binwalk`, read-only Python fallback) |
 | **Disk & RAM Dumps** | `.img`, `.dd`, `.raw`, `.mem`, `.vmem`, `.dmp` | Integrated (`fls`/`icat`, `vol` / Volatility 3) |
 | **Documents & Images** | `.pdf`, `.png`, `.jpg`, `.jpeg`, `.gif` | Integrated (`pdftotext`, `tesseract` OCR + trailing payload detection) |
-| **Network Captures** | `.pcap`, `.pcapng`, `.cap` | Partial — magic bytes + strings only (`tshark` wrapper not yet integrated) |
-| **Databases** | `.db`, `.sqlite`, `.sqlite3` | Partial — magic bytes + strings / Python `sqlite3` fallback (`sqlite3` CLI wrapper not yet integrated) |
+| **Network Captures** | `.pcap`, `.pcapng`, `.cap` | Integrated (`tshark` packet dissection + magic bytes + strings) |
+| **Databases** | `.db`, `.sqlite`, `.sqlite3`, `.sql` | Integrated (`sqlite3 -readonly` schema inspection + Python `sqlite3` fallback; `.sql` plain-text + auto-decode) |
 
 ## Architecture
 
@@ -57,7 +57,7 @@ vigil capabilities
 bash scripts/install-tools.sh yara
 bash scripts/install-tools.sh strings r2
 ```
-Supported flat tool names: `yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2` (falls back to `sys/install.sh` when `apt` has no candidate + optional `r2ghidra`), `binwalk`, `tesseract`, and `pdftotext`.
+Supported flat tool names: `yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2` (falls back to `sys/install.sh` when `apt` has no candidate + optional `r2ghidra`), `binwalk`, `tesseract`, `pdftotext`, `tshark`, and `sqlite3`.
 
 ### 3. Connect via MCP
 Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client configuration, or follow [integrations/README.md](./integrations/README.md).
@@ -73,7 +73,7 @@ Copy the entry from [mcp.example.json](./mcp.example.json) into your MCP client 
 Copy [config.example.toml](./config.example.toml) to `~/.config/vps-forensic-mcp/config.toml` (Linux/WSL) or `%APPDATA%\vps-forensic-mcp\config.toml` (Windows). Store only environment-variable names (`api_key_env`), never raw API keys.
 
 ## Operational Notes & Limitations
-- **Cross-OS Compatibility:** All 10 external tools (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`) are **optional**. Missing tools are reported explicitly as `[MISSING]` / `unavailable` via `vigil capabilities`, `/capabilities`, or `install_tool` and never treated as clean results.
+- **Cross-OS Compatibility:** All 12 external tools (`yara`, `fls`, `icat`, `vol`, `strings`, `objdump`, `r2`, `binwalk`, `tesseract`, `pdftotext`, `tshark`, `sqlite3`) are **optional**. Missing tools are reported explicitly as `[MISSING]` / `unavailable` via `vigil capabilities`, `/capabilities`, or `install_tool` and never treated as clean results.
   - **Linux / WSL (Recommended):** Full native & external tool support; Windows paths (`D:\...`) auto-convert to `/mnt/d/...` on WSL.
   - **Docker:** Ships with `yara`, `sleuthkit`, `volatility3`, `tesseract-ocr`, and `poppler-utils` pre-installed.
   - **macOS / Windows Native:** Core Rust triage, SHA-256, magic bytes, and UTC timeline work natively; optional CLI tools must be in `PATH`.

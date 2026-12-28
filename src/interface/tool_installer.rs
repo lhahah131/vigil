@@ -12,21 +12,26 @@ use super::tui::log_agent_event;
 pub(crate) fn extract_python_script_from_reply(reply: &str) -> Option<String> {
     let mut lines = reply.lines().peekable();
     while let Some(line) = lines.next() {
-        let trimmed = line.trim().trim_matches('`');
-        if !trimmed.eq_ignore_ascii_case("RUN_SCRIPT: python3")
-            && !trimmed.eq_ignore_ascii_case("RUN_SCRIPT: python")
-        {
+        let upper = line.to_ascii_uppercase();
+        if !upper.contains("RUN_SCRIPT: PYTHON3") && !upper.contains("RUN_SCRIPT: PYTHON") {
             continue;
         }
-        while let Some(next) = lines.peek() {
-            if next.trim().is_empty() {
-                lines.next();
-            } else {
-                break;
+        // Scan a few following lines for the opening ``` fence (tolerates small models putting prose in between).
+        let mut found_fence = false;
+        for _ in 0..6 {
+            match lines.peek().map(|s| s.trim()) {
+                Some(f) if f.starts_with("```") => {
+                    lines.next();
+                    found_fence = true;
+                    break;
+                }
+                Some(_) => {
+                    lines.next();
+                }
+                None => break,
             }
         }
-        let fence = lines.next()?.trim();
-        if !fence.starts_with("```") {
+        if !found_fence {
             continue;
         }
         let mut body = Vec::new();
@@ -36,6 +41,26 @@ pub(crate) fn extract_python_script_from_reply(reply: &str) -> Option<String> {
                 return (!script.trim().is_empty()).then_some(script);
             }
             body.push(code_line);
+        }
+    }
+    None
+}
+
+/// Extracts a fenced ```` ```python ```` block without requiring the `RUN_SCRIPT:` marker.
+/// Used only on follow-up script verification rounds when a model forgets the marker.
+pub(crate) fn extract_fenced_python_fallback(reply: &str) -> Option<String> {
+    let mut lines = reply.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim().to_ascii_lowercase();
+        if trimmed == "```python" || trimmed == "```py" {
+            let mut body = Vec::new();
+            for code_line in lines.by_ref() {
+                if code_line.trim().starts_with("```") {
+                    let script = body.join("\n");
+                    return (!script.trim().is_empty()).then_some(script);
+                }
+                body.push(code_line);
+            }
         }
     }
     None
@@ -113,9 +138,15 @@ pub(crate) fn run_operator_approved_script<W: Write>(
             let _ = out.flush();
             Some(text)
         }
-        Err(err) => {
-            let _ = log_step_done(out, "cmd", false, &format!("script failed: {err:?}"));
+        Err(crate::tools::wrapper::ToolExecError::Cancelled { .. }) => {
+            let _ = log_step_done(out, "cmd", false, "script cancelled by operator");
             None
+        }
+        Err(err) => {
+            let _ = log_step_done(out, "cmd", false, &format!("script failed: {err}"));
+            Some(format!(
+                "[SCRIPT FAILED]\n{err}\nFix the bug in the script and emit a corrected `RUN_SCRIPT: python3` block."
+            ))
         }
     }
 }
@@ -326,7 +357,7 @@ fn install_radare2_from_source() -> bool {
 pub(crate) fn install_catalog_tool(name: &str) -> Result<String, String> {
     let Some(entry) = crate::tools::capability::lookup_catalog_tool(name) else {
         return Err(format!(
-            "tool '{name}' is not in the flat install-tools catalog (supported: yara, fls, icat, vol, strings, objdump, r2, binwalk, tesseract, pdftotext)"
+            "tool '{name}' is not in the flat install-tools catalog (supported: yara, fls, icat, vol, strings, objdump, r2, binwalk, tesseract, pdftotext, tshark, sqlite3)"
         ));
     };
     if tool_exists(entry.bin) {

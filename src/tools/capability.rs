@@ -112,6 +112,18 @@ pub const TOOL_CATALOG: &[ToolCatalogEntry] = &[
         aliases: &["pdftotext", "poppler-utils"],
         purpose: "PDF text extraction",
     },
+    ToolCatalogEntry {
+        bin: "tshark",
+        install_pkg: "tshark",
+        aliases: &["tshark", "wireshark"],
+        purpose: "PCAP/PCAPNG network packet capture analysis",
+    },
+    ToolCatalogEntry {
+        bin: "sqlite3",
+        install_pkg: "sqlite3",
+        aliases: &["sqlite3", "sqlite"],
+        purpose: "SQLite database schema and query inspection",
+    },
 ];
 
 pub fn lookup_catalog_tool(name: &str) -> Option<&'static ToolCatalogEntry> {
@@ -133,6 +145,8 @@ pub struct CapabilitiesReport {
     pub binwalk: BinaryCapability,
     pub tesseract: BinaryCapability,
     pub pdftotext: BinaryCapability,
+    pub tshark: BinaryCapability,
+    pub sqlite3: BinaryCapability,
 }
 
 impl CapabilitiesReport {
@@ -152,6 +166,8 @@ impl CapabilitiesReport {
             binwalk: detect_binary(None, "binwalk"),
             tesseract: detect_binary(None, "tesseract"),
             pdftotext: detect_binary(None, "pdftotext"),
+            tshark: detect_binary(config.tools.tshark.as_deref(), "tshark"),
+            sqlite3: detect_binary(config.tools.sqlite3.as_deref(), "sqlite3"),
         }
     }
 
@@ -171,6 +187,8 @@ impl CapabilitiesReport {
             "binwalk" => Some(&self.binwalk),
             "tesseract" => Some(&self.tesseract),
             "pdftotext" => Some(&self.pdftotext),
+            "tshark" => Some(&self.tshark),
+            "sqlite3" => Some(&self.sqlite3),
             _ => None,
         }
     }

@@ -6,6 +6,8 @@
 yara = ""
 fls = ""
 vol = ""
+tshark = ""
+sqlite3 = ""
 
 [orchestrator]
 default_mode = "manual"

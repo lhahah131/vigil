@@ -8,9 +8,9 @@ set -euo pipefail
 #   bash scripts/install-tools.sh <tool> [...]    # Install only the requested tool(s)
 #
 # Supported tools:
-#   yara fls icat vol strings objdump r2 binwalk tesseract pdftotext
+#   yara fls icat vol strings objdump r2 binwalk tesseract pdftotext tshark sqlite3
 
-ALL_TOOLS=(yara fls icat vol strings objdump r2 binwalk tesseract pdftotext)
+ALL_TOOLS=(yara fls icat vol strings objdump r2 binwalk tesseract pdftotext tshark sqlite3)
 APT_UPDATED=0
 
 print_status() {
@@ -84,6 +84,13 @@ install_one() {
       ;;
     pdftotext|poppler-utils)
       install_apt_pkg poppler-utils
+      ;;
+    tshark|wireshark)
+      ensure_apt_updated
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+      ;;
+    sqlite3|sqlite)
+      install_apt_pkg sqlite3
       ;;
     *)
       echo "  [ERROR] Unknown tool '$target'." >&2

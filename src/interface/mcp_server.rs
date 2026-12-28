@@ -186,7 +186,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "install_tool",
-            "description": "Check flat per-tool status ([OK]/[MISSING]) when 'tool' is omitted or 'status', or install a single allowlisted tool from scripts/install-tools.sh (yara, fls, icat, vol, strings, objdump, r2, binwalk, tesseract, pdftotext). Only call after evidence indicates that specific tool is needed.",
+            "description": "Check flat per-tool status ([OK]/[MISSING]) when 'tool' is omitted or 'status', or install a single allowlisted tool from scripts/install-tools.sh (yara, fls, icat, vol, strings, objdump, r2, binwalk, tesseract, pdftotext, tshark, sqlite3). Only call after evidence indicates that specific tool is needed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

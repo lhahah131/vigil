@@ -10,6 +10,7 @@ mod orchestrator;
 mod orchestrator_ui;
 mod prompt_library;
 mod raw_input;
+mod sql_inspect;
 mod tool_installer;
 pub mod tui;
 mod tui_chat;
