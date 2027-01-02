@@ -327,6 +327,7 @@ pub(super) fn handle_free_models<W: Write>(
             enabled: true,
             endpoint: Some("https://openrouter.ai/api/v1".to_string()),
             api_key_env,
+            auth_profile: None,
             context_window: None,
             effort: Some(EffortLevel::Medium),
         });
@@ -448,6 +449,7 @@ pub(super) fn handle_add_model<W: Write>(
         enabled: true,
         endpoint,
         api_key_env,
+        auth_profile: None,
         context_window,
         effort: Some(EffortLevel::Medium),
     });

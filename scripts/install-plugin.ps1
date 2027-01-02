@@ -102,6 +102,32 @@ $Targets = if ($Client -eq "all") {
 
 Write-Host "Target WSL binary: $VigilBin" -ForegroundColor Gray
 
+# Ensure vigil binary is installed in WSL (using Linux ext4 target dir to avoid Windows Defender overhead)
+# and automatically generate/refresh its SHA-256 checksum.
+if ($DryRun) {
+    Write-Host "[DRY-RUN] Ensure WSL binary exists (else run cargo install) and write $VigilBin.sha256" -ForegroundColor Yellow
+} else {
+    wsl.exe --cd "$RepoRoot" -- bash -c '
+        set -euo pipefail
+        [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/vigil-target}"
+        BIN="$HOME/.cargo/bin/vigil"
+        if [ ! -f "$BIN" ]; then
+            echo "[INFO] Installing vigil binary into WSL..."
+            cargo install --path .
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$HOME/.cargo/bin" && sha256sum vigil > vigil.sha256)
+        elif command -v shasum >/dev/null 2>&1; then
+            (cd "$HOME/.cargo/bin" && shasum -a 256 vigil > vigil.sha256)
+        fi
+        echo "[OK] SHA-256 ready -> $BIN.sha256"
+    '
+    if ($LASTEXITCODE -ne 0) {
+        throw "Gagal memastikan binary WSL / membuat SHA-256 checksum."
+    }
+}
+
 foreach ($t in $Targets) {
     switch ($t) {
         "claude-desktop" {

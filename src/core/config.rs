@@ -86,6 +86,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
+    pub auth_profile: Option<String>,
+    #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
     pub effort: Option<EffortLevel>,
@@ -316,6 +318,14 @@ impl AppConfig {
                 if environment_variable.trim().is_empty() {
                     return Err(invalid_value(
                         "orchestrator.models.api_key_env",
+                        "must not be empty",
+                    ));
+                }
+            }
+            if let Some(auth_profile) = &model.auth_profile {
+                if auth_profile.trim().is_empty() {
+                    return Err(invalid_value(
+                        "orchestrator.models.auth_profile",
                         "must not be empty",
                     ));
                 }

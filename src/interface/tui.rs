@@ -21,6 +21,7 @@ pub struct ShellSession {
     pub orchestrator_enabled: bool,
     pub session_tokens: u64,
     pub(crate) active_prompt: Option<PromptTemplate>,
+    pub watch_context: Option<(PathBuf, String)>,
 }
 
 impl ShellSession {
@@ -53,6 +54,7 @@ impl ShellSession {
             orchestrator_enabled: false,
             session_tokens: 0,
             active_prompt: None,
+            watch_context: None,
         }
     }
 
@@ -125,8 +127,13 @@ impl ShellSession {
             .as_ref()
             .map(|prompt| format!(" · prompt \x1b[36m{}\x1b[0m", prompt.name))
             .unwrap_or_default();
+        let watch_label = if self.watch_context.is_some() {
+            " · \x1b[32mwatch-sync\x1b[0m"
+        } else {
+            ""
+        };
         format!(
-            "\x1b[33m{mode_str}\x1b[0m · {route_str} · {case_str} ({phase_str}) · budget {budget_str} · \x1b[36m{model_str}\x1b[0m · {ctx_display}{prompt_label}"
+            "\x1b[33m{mode_str}\x1b[0m · {route_str} · {case_str} ({phase_str}) · budget {budget_str} · \x1b[36m{model_str}\x1b[0m · {ctx_display}{prompt_label}{watch_label}"
         )
     }
 }
@@ -245,7 +252,7 @@ pub(super) fn print_header<W: Write>(session: &ShellSession, out: &mut W) -> io:
     writeln!(out)?;
     writeln!(
         out,
-        "  \x1b[38;5;39m  ▄███▄  \x1b[0m  \x1b[1;38;5;45mvigil\x1b[0m \x1b[90mv{}\x1b[0m",
+        "  \x1b[38;5;39m  ▄███▄  \x1b[0m  \x1b[1;38;5;45msvir\x1b[0m \x1b[90mv{} · Server Vigilance & Incident Response\x1b[0m",
         env!("CARGO_PKG_VERSION")
     )?;
     writeln!(
@@ -589,6 +596,7 @@ mod tests {
             enabled: true,
             endpoint: Some("http://127.0.0.1:11434".to_string()),
             api_key_env: None,
+            auth_profile: None,
             context_window: Some(100_000),
             effort: None,
         });

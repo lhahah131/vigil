@@ -1,0 +1,53 @@
+# vigil watch — Example Configuration (Stage 1 Contract)
+# No secret values allowed here. Reference environment variable names only.
+
+[device]
+id = "vps-prod-01"
+role = "sensor" # "sensor" (Device 1) | "analyzer" (Device 2) | "sandbox" (Device 3)
+mode = "sensor" # "sensor" | "agentless"
+learning_days = 14
+
+[transport]
+device2_ingest_url = "https://10.8.0.2:8443/v1/events"
+device3_payload_url = "https://10.8.0.3:9443/v1/payload"
+device3_ack_url = "https://10.8.0.3:9444/v1/ack"
+ingest_key_env = "VIGIL_INGEST_KEY"
+contain_key_env = "VIGIL_CONTAIN_KEY"
+contain_cmd_ttl_secs = 60
+heartbeat_interval_secs = 30
+heartbeat_miss_threshold = 4
+
+[spool]
+max_spool_mb = 256
+max_events_per_sec = 50
+exclude_paths = [
+  "node_modules",
+  "target",
+  "/var/cache",
+  "/var/lib/mysql",
+  "/var/lib/postgresql",
+]
+
+[sensors]
+watch_paths = ["/tmp", "/var/tmp", "/var/www", "/etc/cron.d", "/etc/systemd/system"]
+upload_paths = ["/var/www/uploads"]
+poll_fallback_secs = 5
+watch_proc_net = ["tcp", "tcp6", "udp", "udp6", "unix"]
+detect_docker_overlay_alert_only = true
+
+[ai]
+provider = "ollama" # "ollama" | "api"
+model = ""
+endpoint = "http://127.0.0.1:11434"
+api_key_env = "VIGIL_AI_API_KEY"
+offline_mode = "spool_and_degrade"
+
+[alerts]
+telegram_bot_token_env = "VIGIL_TELEGRAM_BOT_TOKEN"
+telegram_group_chat_id = ""
+soc_webhook_url = ""
+soc_webhook_token_env = "VIGIL_SOC_WEBHOOK_TOKEN"
+tier1_digest_cron_utc = "0 1 * * *"
+tier2_ack_timeout_mins = 15
+cooldown_secs = 300
+cert_expiry_warn_days = [30, 14, 3]

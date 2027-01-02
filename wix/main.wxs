@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WiX v3 manifest for building a Windows .msi installer via cargo-wix.
+  Install tool: cargo install cargo-wix (requires WiX Toolset v3 on PATH)
+  Build MSI:    cargo wix (add nocapture flag if needed)
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Product
+        Id="*"
+        Name="vigil"
+        UpgradeCode="6C2E9A74-1D3F-4B88-A5C2-9E4F7B0D2A11"
+        Manufacturer="vigil"
+        Language="1033"
+        Codepage="1252"
+        Version="0.1.0">
+
+        <Package
+            Id="*"
+            Keywords="Installer,DFIR,Forensics,CLI,MCP"
+            Description="vigil Linux VPS DFIR CLI and MCP Server"
+            InstallerVersion="450"
+            Languages="1033"
+            Compressed="yes"
+            SummaryCodepage="1252"
+            InstallScope="perUser"/>
+
+        <MajorUpgrade DowngradeErrorMessage="A newer version of vigil is already installed."/>
+        <Media Id="1" Cabinet="media1.cab" EmbedCab="yes"/>
+
+        <Directory Id="TARGETDIR" Name="SourceDir">
+            <Directory Id="LocalAppDataFolder">
+                <Directory Id="APPLICATIONFOLDER" Name="vigil">
+                    <Component Id="VigilBinary" Guid="A1B2C3D4-E5F6-4789-80AB-CDEF12345678">
+                        <File Id="VigilExe" Source="target\release\vigil.exe" KeyPath="yes"/>
+                    </Component>
+                    <Component Id="VigilDocs" Guid="B2C3D4E5-F6A7-4890-91BC-DEF123456789">
+                        <File Id="ReadmeMd" Source="README.md" KeyPath="yes"/>
+                        <File Id="ConfigExample" Source="config.example.toml"/>
+                    </Component>
+                    <Component Id="PathEnv" Guid="C3D4E5F6-A7B8-4901-82CD-EF1234567890">
+                        <RegistryValue Root="HKCU" Key="Software\vigil" Name="PathAdded" Type="integer" Value="1" KeyPath="yes"/>
+                        <Environment Id="PATH" Name="PATH" Value="[APPLICATIONFOLDER]" Permanent="no" Part="last" Action="set" System="no"/>
+                    </Component>
+                </Directory>
+            </Directory>
+        </Directory>
+
+        <Feature Id="MainFeature" Title="vigil" Level="1">
+            <ComponentRef Id="VigilBinary"/>
+            <ComponentRef Id="VigilDocs"/>
+            <ComponentRef Id="PathEnv"/>
+        </Feature>
+    </Product>
+</Wix>

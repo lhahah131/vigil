@@ -35,6 +35,18 @@ models = []
 # endpoint = "https://api.openai.com"
 # api_key_env = "OPENAI_API_KEY"
 # enabled = true
+#
+# Or use local auth store (`/login openrouter` or `/login <profile>` -> auth.json):
+# [!] ToS Warning: Check each provider's Terms of Service before reusing subscription
+#     accounts (e.g., Google Gemini/Antigravity, GitHub Copilot, ChatGPT Plus, Claude Pro)
+#     outside official apps — doing so can trigger suspension or auto-unsubscribe.
+# [[orchestrator.models]]
+# name = "openrouter-oauth"
+# provider = "api"
+# model = "deepseek/deepseek-chat"
+# endpoint = "https://openrouter.ai/api/v1"
+# auth_profile = "openrouter"
+# enabled = true
 
 [orchestrator.tool_budget]
 max_calls = 15

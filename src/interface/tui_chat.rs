@@ -90,6 +90,13 @@ pub(super) fn handle_prompt<W: Write>(
             }
         }
     }
+    if let Some((watch_path, watch_summary)) = &session.watch_context {
+        evidence_context.push_str(&format!(
+            "\n\nLive vigil watch patrol spool ({}):\n{}",
+            watch_path.display(),
+            super::orchestrator::wrap_untrusted_evidence(watch_summary)
+        ));
+    }
 
     let tool_status = crate::tools::capability::CapabilitiesReport::detect(&session.config)
         .format_status_summary();
@@ -100,6 +107,9 @@ pub(super) fn handle_prompt<W: Write>(
             case.current_phase,
             case.findings.len()
         ),
+        None if session.watch_context.is_some() => {
+            format!("Live vigil watch patrol spool is synced and attached. {tool_status}")
+        }
         None => format!("No case is loaded yet. {tool_status}"),
     };
     let system_prompt = super::orchestrator::single_system_prompt(

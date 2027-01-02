@@ -1,0 +1,43 @@
+# vigil watch — Example Policy Contract (Stage 1 Contract)
+# Stored outside AI prompts:
+#   Linux:   ~/.config/vps-forensic-mcp/policy_contract.toml
+#   Windows: %APPDATA%\vps-forensic-mcp\policy_contract.toml
+# AI chat/prompts can NEVER modify this file.
+
+schema_version = 1
+enabled = false # Fail-safe: false forces observe_only / alert_only mode.
+
+[protection]
+# Hard-blocked in Rust: no SIGSTOP, stop, restart, or quarantine_move ever.
+protected_services = ["sshd", "postgres", "mysql", "redis", "vigil-watch"]
+protected_paths = ["/etc/ssh", "/boot", "/usr/bin", "/lib"]
+
+# Freeze/block offending egress destination only; keep the service running.
+egress_high_risk_services = ["nginx", "node", "python", "php-fpm"]
+
+# Hard-blocked from IP blocking (auto-detected loopback/gateway/DNS/self/Device 2&3 merged at runtime).
+allowlist_infra = [
+  "10.8.0.2",
+  "10.8.0.3",
+]
+
+[ai_actions]
+delete_files = false # Locked permanently to false.
+allow_quarantine_move = true
+allow_restore_quarantine = true
+allow_pause_process = true
+allow_temp_ip_block = true
+require_multi_signal_count = 2
+fast_path_unattended_timeout_mins = 5
+
+[circuit_breaker]
+max_quarantine_per_10m = 5
+max_pause_per_10m = 3
+max_ip_blocks_per_10m = 10
+healthcheck_url = "http://127.0.0.1:8080/health"
+healthcheck_timeout_secs = 5
+
+[oncall]
+# Dual-delivery targets (Telegram user IDs / emergency channels). No secrets here.
+oncall_recipients = []
+fallback_oncall_recipients = []

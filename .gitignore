@@ -40,6 +40,10 @@ integrations/vscode/
 *.swp
 NOTES_LOCAL.md
 vigil_notes.md
+update.md
+output.md
+tmp_watch/
+.sha256*
 .venv/
 __pycache__/
 node_modules/

@@ -20,6 +20,12 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "Show MCP server JSON config for clients"),
     ("/config", "Show config path and API/Ollama models"),
     (
+        "/login <openrouter|profile>",
+        "Local login (OpenRouter PKCE) or save token with ToS warning",
+    ),
+    ("/logout <profile>", "Remove saved auth profile from auth.json"),
+    ("/auth [status]", "Show saved local auth profiles and ToS warning"),
+    (
         "/capabilities",
         "Show flat [OK]/[MISSING] status for all 10 external tools",
     ),
@@ -49,6 +55,10 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     (
         "/model [add|free|list|test|on|off|<name>]",
         "Manage models, routing, and orchestrator mode",
+    ),
+    (
+        "/watch-sync [path|off]",
+        "Load latest vigil watch spool into chat context",
     ),
     (
         "/prompt [list|off]",
@@ -140,6 +150,72 @@ pub(super) fn print_slash_menu<W: Write>(out: &mut W) -> io::Result<()> {
     Ok(())
 }
 
+fn handle_watch_sync_command<W: Write>(
+    session: &mut ShellSession,
+    args: &[&str],
+    out: &mut W,
+) -> io::Result<()> {
+    if matches!(args, ["off"]) {
+        session.watch_context = None;
+        writeln!(out, "  \x1b[90m└\x1b[0m watch-sync cleared")?;
+        return Ok(());
+    }
+    let default_spool = session
+        .vault
+        .root()
+        .parent()
+        .map(|p| p.join("watch_spool.jsonl"));
+    let chosen = if !args.is_empty() {
+        Some(std::path::PathBuf::from(args.join(" ")))
+    } else {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(p) = default_spool {
+            candidates.push(p);
+        }
+        candidates.push(std::path::PathBuf::from(
+            "/tmp/vigil_docker_out/watch_spool.jsonl",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/tmp/vigil_ai_patrol_test/state/watch_spool.jsonl",
+        ));
+        candidates.into_iter().find(|p| p.is_file())
+    };
+    let Some(path) = chosen.filter(|p| p.is_file()) else {
+        writeln!(
+            out,
+            "  \x1b[33m└ no watch_spool.jsonl found:\x1b[0m pass an explicit path, e.g. /watch-sync /path/to/watch_spool.jsonl"
+        )?;
+        return Ok(());
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) => {
+            writeln!(out, "  \x1b[31m└ read error:\x1b[0m {err}")?;
+            return Ok(());
+        }
+    };
+    let all_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = all_lines.len().saturating_sub(25);
+    let mut joined = all_lines[start..].join("\n");
+    if joined.len() > 8192 {
+        joined = joined.chars().take(8192).collect();
+    }
+    let redacted = crate::core::watch_sensor::redact_after_decode(&joined);
+    let shown = all_lines.len() - start;
+    session.watch_context = Some((path.clone(), redacted));
+    writeln!(
+        out,
+        "  \x1b[32m└ watch-sync ready:\x1b[0m loaded latest {shown}/{} events from {}",
+        all_lines.len(),
+        path.display()
+    )?;
+    writeln!(
+        out,
+        "  \x1b[90m  now just ask normally (e.g. 'Apakah ada anomali?'). Use /watch-sync off to clear.\x1b[0m"
+    )?;
+    Ok(())
+}
+
 pub(super) fn handle_slash_command<W: Write>(
     session: &mut ShellSession,
     input: &str,
@@ -149,6 +225,7 @@ pub(super) fn handle_slash_command<W: Write>(
     match parts.first().copied().unwrap_or("") {
         "/exit" | "/quit" => return Ok(false),
         "/help" => print_slash_menu(out)?,
+        "/watch-sync" => handle_watch_sync_command(session, &parts[1..], out)?,
         "/prompt" => handle_prompt_command(session, &parts[1..], out)?,
         "/mcp" => {
             let mcp_json = serde_json::json!({
@@ -188,9 +265,10 @@ pub(super) fn handle_slash_command<W: Write>(
                         if is_env_name { k } else { "<REDACTED>" }
                     })
                     .unwrap_or("none");
+                let auth_display = m.auth_profile.as_deref().unwrap_or("none");
                 writeln!(
                     out,
-                    "    - {} ({:?} / {}) endpoint={} key_env={key_display}",
+                    "    - {} ({:?} / {}) endpoint={} key_env={key_display} auth_profile={auth_display}",
                     m.name,
                     m.provider,
                     m.model,
@@ -198,6 +276,9 @@ pub(super) fn handle_slash_command<W: Write>(
                 )?;
             }
         }
+        "/login" => super::tui_auth::handle_login_command(parts.get(1).copied(), out)?,
+        "/logout" => super::tui_auth::handle_logout_command(parts.get(1).copied(), out)?,
+        "/auth" => super::tui_auth::handle_auth_status_command(out)?,
         "/clear" => {
             write!(out, "\x1b[2J\x1b[H")?;
             print_header(session, out)?;

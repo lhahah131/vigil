@@ -41,7 +41,7 @@ pub(crate) fn auto_decode_findings(text: &str) -> String {
         }
         let raw_trimmed = raw.trim();
         let (from_kv, tok) = match raw_trimmed.split_once('=') {
-            Some((k, v)) if !k.is_empty() && v.len() >= 6 && !v.contains('=') => (true, v),
+            Some((k, v)) if !k.is_empty() && v.len() >= 6 && !v.trim_end_matches('=').contains('=') => (true, v),
             _ => (false, raw_trimmed),
         };
         if tok.len() < 6 || !seen.insert(tok) {
