@@ -4,6 +4,11 @@
 
 Terminal-first, zero Web UI, zero secret leakage (`<REDACTED>`), and strict read-only evidence integrity (SHA-256 Chain of Custody).
 
+> [!WARNING]
+> **Testing & Production Readiness Notice (Lab / Docker Only):**
+> `svir` has **not yet been validated in real-world production environments (live VPS or bare-metal servers)**. Current testing is limited to unit/integration tests, local WSL/Linux simulations, and isolated Docker labs (`tests/vps_docker_lab/`).
+> Before deploying to any real server, always start with `enabled = false` (**`observe_only`** mode in `policy_contract.toml`), verify `protected` services and `allowlist_infra`, and perform staging tests first.
+
 ---
 
 ## Core Capabilities
